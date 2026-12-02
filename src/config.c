@@ -91,8 +91,8 @@ static char *trim(char *s)
     return s;
 }
 
-int config_load_all(const char *path, struct config *cfg, struct soil_config *soil,
-                    char *why, size_t why_len)
+int config_load_settings(const char *path, struct config *cfg, struct soil_config *soil,
+                         struct daylight_config *day, char *why, size_t why_len)
 {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -100,6 +100,8 @@ int config_load_all(const char *path, struct config *cfg, struct soil_config *so
             config_defaults(cfg);
             if (soil)
                 config_soil_defaults(soil);
+            if (day)
+                daylight_defaults(day);
             return CONFIG_OK;
         }
         snprintf(why, why_len, "cannot open: %s", strerror(errno));
@@ -108,8 +110,11 @@ int config_load_all(const char *path, struct config *cfg, struct soil_config *so
 
     struct config tmp;
     struct soil_config stmp;
+    struct daylight_config dtmp;
     config_defaults(&tmp);
     config_soil_defaults(&stmp);
+    daylight_defaults(&dtmp);
+    bool have_rise = false, have_set = false;
     char line[256];
     int lineno = 0;
     int rc = CONFIG_OK;
@@ -145,6 +150,12 @@ int config_load_all(const char *path, struct config *cfg, struct soil_config *so
             ok = config_parse_soil_raw(val, &stmp.wet_raw) == 0;
         else if (strcmp(key, "soil_optimal") == 0)
             ok = light_parse_level(val, &stmp.optimal) == 0;
+        else if (strcmp(key, "sunrise") == 0)
+            ok = (have_rise = daylight_parse_hhmm(val, &dtmp.sunrise_min) == 0);
+        else if (strcmp(key, "sunset") == 0)
+            ok = (have_set = daylight_parse_hhmm(val, &dtmp.sunset_min) == 0);
+        else if (strcmp(key, "light_hours") == 0)
+            ok = daylight_parse_hours(val, &dtmp.light_tenths) == 0;
         else {
             snprintf(why, why_len, "line %d: unknown key '%s'", lineno, key);
             rc = CONFIG_E_MALFORMED;
@@ -161,6 +172,15 @@ int config_load_all(const char *path, struct config *cfg, struct soil_config *so
                  (int)stmp.wet_raw, (int)stmp.dry_raw);
         rc = CONFIG_E_MALFORMED;
     }
+    if (rc == CONFIG_OK && have_rise != have_set) {
+        snprintf(why, why_len, "set both sunrise and sunset, or neither");
+        rc = CONFIG_E_MALFORMED;
+    }
+    if (rc == CONFIG_OK && have_rise && dtmp.sunset_min <= dtmp.sunrise_min) {
+        snprintf(why, why_len, "sunset must be later than sunrise (overnight not supported)");
+        rc = CONFIG_E_MALFORMED;
+    }
+    dtmp.enabled = have_rise && have_set;
     if (rc == CONFIG_OK && ferror(f)) {
         snprintf(why, why_len, "read error");
         rc = CONFIG_E_IO;
@@ -170,17 +190,25 @@ int config_load_all(const char *path, struct config *cfg, struct soil_config *so
         *cfg = tmp;
         if (soil)
             *soil = stmp;
+        if (day)
+            *day = dtmp;
     }
     return rc;
 }
 
-int config_load(const char *path, struct config *cfg, char *why, size_t why_len)
+int config_load_all(const char *path, struct config *cfg, struct soil_config *soil,
+                    char *why, size_t why_len)
 {
-    return config_load_all(path, cfg, NULL, why, why_len);
+    return config_load_settings(path, cfg, soil, NULL, why, why_len);
 }
 
-int config_save_all(const char *path, const struct config *cfg,
-                    const struct soil_config *soil)
+int config_load(const char *path, struct config *cfg, char *why, size_t why_len)
+{
+    return config_load_settings(path, cfg, NULL, NULL, why, why_len);
+}
+
+int config_save_settings(const char *path, const struct config *cfg,
+                         const struct soil_config *soil, const struct daylight_config *day)
 {
     char tmp[512];
     if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp)
@@ -205,6 +233,18 @@ int config_save_all(const char *path, const struct config *cfg,
             bad |= fprintf(f, "soil_dry_raw=%d\nsoil_wet_raw=%d\n",
                            (int)soil->dry_raw, (int)soil->wet_raw) < 0;
     }
+    if (day) {
+        char a[8], b[8], h[16];
+        if (day->light_tenths >= LIGHT_HOURS_MIN_TENTHS
+            && day->light_tenths <= LIGHT_HOURS_MAX_TENTHS)
+            bad |= fprintf(f, "light_hours=%s\n",
+                           daylight_format_tenths(day->light_tenths, h, sizeof h)) < 0;
+        if (day->enabled && day->sunrise_min >= 0 && day->sunset_min > day->sunrise_min
+            && day->sunset_min < DAY_MINUTES)
+            bad |= fprintf(f, "sunrise=%s\nsunset=%s\n",
+                           daylight_format_hhmm(day->sunrise_min, a, sizeof a),
+                           daylight_format_hhmm(day->sunset_min, b, sizeof b)) < 0;
+    }
     bad |= fflush(f) != 0;
     bad |= fsync(fileno(f)) != 0;
     bad |= fclose(f) != 0;
@@ -215,7 +255,13 @@ int config_save_all(const char *path, const struct config *cfg,
     return CONFIG_OK;
 }
 
+int config_save_all(const char *path, const struct config *cfg,
+                    const struct soil_config *soil)
+{
+    return config_save_settings(path, cfg, soil, NULL);
+}
+
 int config_save(const char *path, const struct config *cfg)
 {
-    return config_save_all(path, cfg, NULL);
+    return config_save_settings(path, cfg, NULL, NULL);
 }

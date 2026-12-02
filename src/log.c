@@ -52,11 +52,52 @@ int log_close(struct session_log *log)
 void log_format_reading(char *buf, size_t len, time_t when, fixed4_t level,
                         fixed4_t avg, enum light_verdict v)
 {
-    char ts[32], lv[FIXED4_STR_LEN], av[FIXED4_STR_LEN];
+    log_format_reading_str(buf, len, when, level, &avg, light_verdict_str(v));
+}
+
+void log_format_reading_str(char *buf, size_t len, time_t when, fixed4_t level,
+                            const fixed4_t *avg, const char *verdict)
+{
+    char ts[32], lv[FIXED4_STR_LEN], av[FIXED4_STR_LEN] = "NA";
     iso_time(ts, sizeof ts, when);
+    if (avg)
+        fixed4_format(*avg, av, sizeof av);
     snprintf(buf, len, "%s level=%s avg=%s %s", ts,
-             fixed4_format(level, lv, sizeof lv),
-             fixed4_format(avg, av, sizeof av), light_verdict_str(v));
+             fixed4_format(level, lv, sizeof lv), av, verdict);
+}
+
+void log_append_daylight(char *buf, size_t len, enum daylight_now now,
+                         int64_t today_s, int32_t goal_tenths)
+{
+    size_t used = strnlen(buf, len);
+    if (used >= len)
+        return;
+    char t[16], g[16];
+    snprintf(buf + used, len - used, " now=%s light_today=%sh/%sh", daylight_now_str(now),
+             daylight_format_tenths(daylight_seconds_to_tenths(today_s), t, sizeof t),
+             daylight_format_tenths(goal_tenths, g, sizeof g));
+}
+
+void log_format_day_summary(char *buf, size_t len, time_t when, int64_t total_s,
+                            int32_t goal_tenths, bool met)
+{
+    char ts[32], t[16], g[16];
+    iso_time(ts, sizeof ts, when);
+    snprintf(buf, len, "%s DAY SUMMARY light=%sh/%sh %s", ts,
+             daylight_format_tenths(daylight_seconds_to_tenths(total_s), t, sizeof t),
+             daylight_format_tenths(goal_tenths, g, sizeof g),
+             met ? "GOAL MET" : "NEEDS MORE LIGHT");
+}
+
+void log_format_clock(char *buf, size_t len, time_t when)
+{
+    char ts[32], local[64];
+    struct tm tm;
+    iso_time(ts, sizeof ts, when);
+    if (!localtime_r(&when, &tm)
+        || strftime(local, sizeof local, "local=%Y-%m-%d %H:%M:%S utc_offset=%z", &tm) == 0)
+        snprintf(local, sizeof local, "local=unknown");
+    snprintf(buf, len, "%s CLOCK %s (day/night mode trusts this clock)", ts, local);
 }
 
 void log_format_failure(char *buf, size_t len, time_t when, const char *reason)

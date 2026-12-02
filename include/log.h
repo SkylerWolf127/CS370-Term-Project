@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <time.h>
 
+#include "daylight.h"
 #include "light.h"
 #include "soil.h"
 #include "soil_i2c.h"
@@ -25,6 +26,18 @@ int log_close(struct session_log *log);
 /* "2026-10-26T16:05:00 level=42.1337 avg=41.9020 NEEDS MORE LIGHT" */
 void log_format_reading(char *buf, size_t len, time_t when, fixed4_t level,
                         fixed4_t avg, enum light_verdict v);
+/* Day/night mode: same shape, any verdict text, and avg=NA when `avg` is
+ * NULL (night before any daytime reading). */
+void log_format_reading_str(char *buf, size_t len, time_t when, fixed4_t level,
+                            const fixed4_t *avg, const char *verdict);
+/* Append " now=BRIGHT light_today=2.5h/6.0h" (hours rounded down). */
+void log_append_daylight(char *buf, size_t len, enum daylight_now now,
+                         int64_t today_s, int32_t goal_tenths);
+/* "2026-12-02T16:36:00 DAY SUMMARY light=4.1h/6.0h NEEDS MORE LIGHT" */
+void log_format_day_summary(char *buf, size_t len, time_t when, int64_t total_s,
+                            int32_t goal_tenths, bool met);
+/* "2026-12-02T10:30:00 CLOCK local=2026-12-02 10:30:00 utc_offset=-0700 ..." */
+void log_format_clock(char *buf, size_t len, time_t when);
 /* "2026-10-26T16:05:00 ERROR capture failed: <reason>" */
 void log_format_failure(char *buf, size_t len, time_t when, const char *reason);
 /* Append " soil=DRY raw=1 NEEDS WATER", or " soil=ERROR(<reason>)" when

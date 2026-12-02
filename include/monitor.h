@@ -26,8 +26,10 @@ enum monitor_result {
 };
 
 void monitor_init(struct monitor_state *m);
+/* `day` disabled -> identical behavior and log lines to before day/night mode. */
 enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg,
-                                const struct soil_config *soil_cfg);
+                                const struct soil_config *soil_cfg,
+                                const struct daylight_config *day);
 int monitor_close(struct monitor_state *m);
 
 #endif

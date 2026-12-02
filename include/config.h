@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "daylight.h"
 #include "light.h"
 
 #define CONFIG_PATH "plantsense.conf"
@@ -54,8 +55,10 @@ int config_parse_soil_raw(const char *s, int32_t *out);
 int config_parse_backend(const char *s, enum soil_backend *out);
 
 /*
- * Missing file or key -> defaults and CONFIG_OK. On any error `cfg` and
- * `soil` are left untouched and `why` says which line was bad.
+ * THE loader and saver for production: every setting, every struct.
+ *
+ * Missing file or key -> defaults and CONFIG_OK. On any error nothing is
+ * touched and `why` says which line was bad.
  *
  * File format, one setting per line, '#' comments:
  *   interval_seconds=60
@@ -64,25 +67,34 @@ int config_parse_backend(const char *s, enum soil_backend *out);
  *   soil_dry_raw=200
  *   soil_wet_raw=2000         (must be > soil_dry_raw)
  *   soil_optimal=50.0000
+ *   sunrise=07:00             (HH:MM local; both or neither; sunset > sunrise.
+ *   sunset=17:30               Neither -> day/night mode off)
+ *   light_hours=6.0           (0.1-24.0, one decimal)
  */
-int config_load_all(const char *path, struct config *cfg, struct soil_config *soil,
-                    char *why, size_t why_len);
+int config_load_settings(const char *path, struct config *cfg, struct soil_config *soil,
+                         struct daylight_config *day, char *why, size_t why_len);
 
 /*
  * Write via temp file + rename, so a power cut never leaves half a file.
- * save_all never writes a file that load_all would reject: an invalid
- * calibration pair (wet <= dry) is left out entirely, so the next load
- * uses the defaults for both.
+ * Never writes a file the loader would reject: an invalid calibration pair
+ * (wet <= dry) or an invalid sunrise/sunset pair is left out entirely, so
+ * the next load uses the defaults for it.
  */
-int config_save_all(const char *path, const struct config *cfg,
-                    const struct soil_config *soil);
+int config_save_settings(const char *path, const struct config *cfg,
+                         const struct soil_config *soil, const struct daylight_config *day);
 
 /*
  * Legacy wrappers, kept ONLY for the existing tests. Production code must
- * use the _all versions: config_save writes no soil keys, so calling it
- * would erase the user's soil settings. config_load still validates the
- * soil keys (and the dry/wet pair), then discards them.
+ * use config_load_settings / config_save_settings: the wrappers write
+ * fewer keys (config_save_all: no daylight keys; config_save: no soil or
+ * daylight keys), so calling them would erase settings. The loaders still
+ * validate every key, then discard what they have no struct for.
+ * tests/test_daylight.c fails if any src/ file other than config.c calls them.
  */
+int config_load_all(const char *path, struct config *cfg, struct soil_config *soil,
+                    char *why, size_t why_len);
+int config_save_all(const char *path, const struct config *cfg,
+                    const struct soil_config *soil);
 int config_load(const char *path, struct config *cfg, char *why, size_t why_len);
 int config_save(const char *path, const struct config *cfg);
 
