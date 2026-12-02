@@ -1,0 +1,13 @@
+#!/bin/sh
+# Fault-injection wrapper for rpicam-still. Put this directory first on
+# plantsense's PATH (see scripts/fault/README.md). The production binary has
+# no test hooks: PATH is the only mechanism.
+#
+# While /tmp/plantsense_fault_camera exists: fail like a broken camera.
+# Otherwise: run the real camera with the same arguments. The absolute path
+# means this can never find and re-run itself.
+if [ -e /tmp/plantsense_fault_camera ]; then
+    echo "rpicam-still: fault injected (/tmp/plantsense_fault_camera exists)" >&2
+    exit 1
+fi
+exec /usr/bin/rpicam-still "$@"

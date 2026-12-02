@@ -1,0 +1,42 @@
+# plantsense headless monitor. Template: deploy/install.sh fills in @USER@
+# and @WORKDIR@ and installs it to /etc/systemd/system/plantsense.service.
+#
+# Exit behavior:
+#   - A clean stop (systemctl stop -> SIGTERM) exits 0 and is NOT restarted.
+#   - A crash, SIGKILL, or any other nonzero exit IS restarted after 5 s,
+#     and the new run logs a RECOVERY line first.
+#   - Exit codes 2 (bad config), 7 (bad arguments) and 8 (already running),
+#     from include/exit_codes.h, are NOT restarted: a restart can't fix them.
+
+[Unit]
+Description=plantsense plant light and soil monitor
+# Wait for NTP: the Pi has no battery clock, and timestamps/day accounting need it.
+After=time-sync.target
+# Pull in time-sync.target so the After= above actually has something to wait on.
+Wants=time-sync.target
+# Never stop retrying: an unattended monitor should not give up after a burst of crashes.
+StartLimitIntervalSec=0
+
+[Service]
+# The process stays in the foreground; systemd tracks it directly.
+Type=simple
+# Run as the normal user, who is in the video, i2c and gpio groups; never as root.
+User=@USER@
+# plantsense.conf, logs/ and state/ are relative to this directory.
+WorkingDirectory=@WORKDIR@
+# Headless mode: no menu, never reads stdin.
+ExecStart=@WORKDIR@/build/plantsense --monitor
+# Restart after crashes, signals and nonzero exits, but not after a clean exit 0.
+Restart=on-failure
+# Brief pause so a hard failure doesn't spin the CPU.
+RestartSec=5
+# Kill every process in the unit's cgroup (rpicam-still, gpioget) on stop: no leftovers.
+KillMode=control-group
+# SIGTERM aborts an in-flight capture promptly; 20 s covers the 15 s camera timeout.
+TimeoutStopSec=20
+# Config invalid (2), usage (7), already running (8): restarting cannot fix these.
+RestartPreventExitStatus=2 7 8
+
+[Install]
+# Start at boot in normal multi-user mode.
+WantedBy=multi-user.target
