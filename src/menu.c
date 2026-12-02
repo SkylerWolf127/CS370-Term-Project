@@ -386,8 +386,9 @@ int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_confi
             switch (monitor_run(mon, cfg, soil, day)) {
             case MONITOR_STOPPED:   printf("\nMonitoring stopped.\n"); break;
             case MONITOR_TERMINATE: return PS_EXIT_OK;
-            case MONITOR_E_CAMERA:  return PS_EXIT_CAMERA;
+            case MONITOR_E_CAMERA:  return PS_EXIT_CAMERA;  /* not returned anymore */
             case MONITOR_E_IO:      return PS_EXIT_IO;
+            case MONITOR_E_LOCKED:  return PS_EXIT_LOCKED;
             }
             break;
         case 6:

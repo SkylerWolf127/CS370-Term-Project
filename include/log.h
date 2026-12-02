@@ -9,6 +9,11 @@
 #include "soil.h"
 #include "soil_i2c.h"
 
+/* fsync-shaped, so a test can count or fail the session log's syncs. */
+typedef int (*log_sync_fn)(int fd);
+/* NULL restores the real fsync. */
+void log_set_sync(log_sync_fn fn);
+
 #define LOG_DIR      "logs"
 #define LOG_LINE_MAX 320  /* light part + soil part */
 #define LOG_PATH_MAX 256
@@ -48,7 +53,29 @@ void log_append_soil(char *buf, size_t len, int soil_rc, soil_state_t state);
 void log_append_soil_i2c(char *buf, size_t len, const char *err,
                          const struct soil_i2c_reading *r, const char *verdict);
 
-/* Append one line (no trailing newline needed), then flush and fsync. */
+/* "... EVENT sensor=soil state=LOST ticks=3 reason=<reason>" */
+void log_format_event_lost(char *buf, size_t len, time_t when, const char *sensor,
+                           int ticks, const char *reason);
+/* "... EVENT sensor=soil state=RECOVERED down_for=240s" */
+void log_format_event_recovered(char *buf, size_t len, time_t when, const char *sensor,
+                                int64_t down_for);
+/* "... EVENT clock=BEHIND delta=37" (what: BEHIND or STEPPED) */
+void log_format_event_clock(char *buf, size_t len, time_t when, const char *what,
+                            int64_t delta);
+/* "... RECOVERY previous run ended uncleanly last_tick=... session=... gap=552s
+ * light_today=restored(2.5h)[ partial_last_line=yes]" */
+void log_format_recovery(char *buf, size_t len, time_t when, int64_t last_tick,
+                         const char *session, int64_t gap, const char *light_today,
+                         bool partial_last_line);
+/* "<timestamp> <text>" */
+void log_format_note(char *buf, size_t len, time_t when, const char *text);
+
+/*
+ * Append one line (no trailing newline needed), then flush and fsync.
+ * 0 ok; -1 write or flush failed; 1 written and flushed but fsync failed
+ * (reported by the caller, never fatal: the line survives a crash, just
+ * not necessarily a power cut).
+ */
 int log_write_line(struct session_log *log, const char *line);
 
 /* Newest <dir>/session_*.txt. 0 found, 1 none, -1 error. */

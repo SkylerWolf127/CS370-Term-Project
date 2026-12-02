@@ -8,9 +8,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "durable.h"
+
 #define SESSION_PREFIX "session_"
 #define SESSION_SUFFIX ".txt"
 #define SESSION_STAMP_LEN 15  /* YYYYMMDD_HHMMSS */
+
+/*
+ * Session log durability: fflush protects against a process crash (the
+ * bytes reach the kernel, which writes them out even if we die); fsync is
+ * what protects against power loss (the bytes reach the SD card).
+ */
+static log_sync_fn g_sync = fsync;
+
+void log_set_sync(log_sync_fn fn)
+{
+    g_sync = fn ? fn : fsync;
+}
 
 static void iso_time(char *buf, size_t len, time_t when)
 {
@@ -37,7 +51,12 @@ int log_open(struct session_log *log, const char *dir, time_t started)
         return -1;
     }
     log->fp = fopen(log->path, "a");
-    return log->fp ? 0 : -1;
+    if (!log->fp)
+        return -1;
+    /* Make the new file's directory entry itself survive a power cut. */
+    if (durable_fsync_dir(dir) != 0)
+        fprintf(stderr, "WARNING: fsync %s/ failed: %s\n", dir, strerror(errno));
+    return 0;
 }
 
 int log_close(struct session_log *log)
@@ -100,6 +119,51 @@ void log_format_clock(char *buf, size_t len, time_t when)
     snprintf(buf, len, "%s CLOCK %s (day/night mode trusts this clock)", ts, local);
 }
 
+void log_format_event_lost(char *buf, size_t len, time_t when, const char *sensor,
+                           int ticks, const char *reason)
+{
+    char ts[32];
+    iso_time(ts, sizeof ts, when);
+    snprintf(buf, len, "%s EVENT sensor=%s state=LOST ticks=%d reason=%s", ts, sensor,
+             ticks, reason);
+}
+
+void log_format_event_recovered(char *buf, size_t len, time_t when, const char *sensor,
+                                int64_t down_for)
+{
+    char ts[32];
+    iso_time(ts, sizeof ts, when);
+    snprintf(buf, len, "%s EVENT sensor=%s state=RECOVERED down_for=%llds", ts, sensor,
+             (long long)down_for);
+}
+
+void log_format_event_clock(char *buf, size_t len, time_t when, const char *what,
+                            int64_t delta)
+{
+    char ts[32];
+    iso_time(ts, sizeof ts, when);
+    snprintf(buf, len, "%s EVENT clock=%s delta=%lld", ts, what, (long long)delta);
+}
+
+void log_format_recovery(char *buf, size_t len, time_t when, int64_t last_tick,
+                         const char *session, int64_t gap, const char *light_today,
+                         bool partial_last_line)
+{
+    char ts[32], lt[32];
+    iso_time(ts, sizeof ts, when);
+    iso_time(lt, sizeof lt, (time_t)last_tick);
+    snprintf(buf, len, "%s RECOVERY previous run ended uncleanly last_tick=%s session=%s"
+             " gap=%llds light_today=%s%s", ts, lt, session, (long long)gap, light_today,
+             partial_last_line ? " partial_last_line=yes" : "");
+}
+
+void log_format_note(char *buf, size_t len, time_t when, const char *text)
+{
+    char ts[32];
+    iso_time(ts, sizeof ts, when);
+    snprintf(buf, len, "%s %s", ts, text);
+}
+
 void log_format_failure(char *buf, size_t len, time_t when, const char *reason)
 {
     char ts[32];
@@ -150,8 +214,10 @@ int log_write_line(struct session_log *log, const char *line)
         return -1;
     /* fflush reaches the kernel; fsync reaches the SD card. A power cut
      * then loses at most the reading in flight. */
-    if (fflush(log->fp) != 0 || fsync(fileno(log->fp)) != 0)
+    if (fflush(log->fp) != 0)
         return -1;
+    if (g_sync(fileno(log->fp)) != 0)
+        return 1;  /* the line is written, just not known to be on disk */
     return 0;
 }
 

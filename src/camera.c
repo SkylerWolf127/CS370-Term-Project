@@ -2,6 +2,7 @@
 
 #include "camera.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -9,11 +10,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "proc.h"
 
-#define CAM_TEMPLATE "/tmp/plantsense_XXXXXX"
+#define CAM_TEMPLATE CAM_TMP_DIR "/" CAM_TMP_PREFIX "XXXXXX"
 
 /* Fixed buffer instead of malloc: header slack + padded 24-bit rows. */
 #define CAM_ROW_BYTES ((CAM_WIDTH * 3 + 3) & ~3)
@@ -137,4 +139,30 @@ int camera_measure(fixed4_t *level, int timeout_ms,
         return CAM_E_IMAGE;
     }
     return CAM_OK;
+}
+
+int camera_cleanup_stale(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (!d)
+        return 0;
+    const size_t pre = strlen(CAM_TMP_PREFIX);
+    int removed = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strlen(e->d_name) != pre + CAM_TMP_RANDOM
+            || strncmp(e->d_name, CAM_TMP_PREFIX, pre) != 0)
+            continue;
+        char path[512];
+        if (snprintf(path, sizeof path, "%s/%s", dir, e->d_name) >= (int)sizeof path)
+            continue;
+        struct stat st;
+        /* lstat: never follow a symlink someone planted in /tmp. */
+        if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid())
+            continue;
+        if (unlink(path) == 0)
+            removed++;
+    }
+    closedir(d);
+    return removed;
 }

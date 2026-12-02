@@ -2,13 +2,15 @@
 #define PLANTSENSE_MONITOR_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
+#include "clockcheck.h"
 #include "config.h"
+#include "daylight.h"
+#include "health.h"
 #include "light.h"
 #include "log.h"
-
-/* Give up (and exit PS_EXIT_CAMERA) after this many failures in a row. */
-#define MONITOR_MAX_CAMERA_FAILURES 5
+#include "soil_i2c.h"
 
 /* Lives for the whole run: one session log, one running average. */
 struct monitor_state {
@@ -21,15 +23,44 @@ struct monitor_state {
 enum monitor_result {
     MONITOR_STOPPED,    /* Ctrl-C: back to the menu */
     MONITOR_TERMINATE,  /* SIGTERM: exit cleanly */
-    MONITOR_E_CAMERA,
+    MONITOR_E_CAMERA,   /* never returned anymore: see PS_EXIT_CAMERA */
     MONITOR_E_IO,
+    MONITOR_E_LOCKED,   /* another instance holds state/plantsense.lock */
 };
 
+/* Same shape as soil_i2c_measure. */
+typedef int (*soil_i2c_measure_fn)(bool *id_checked, int32_t dry_raw, int32_t wet_raw,
+                                   struct soil_i2c_reading *out, char *why, size_t why_len);
+
+/*
+ * Everything the loop touches outside itself, so tests can run the real
+ * loop with fakes. Production never calls monitor_set_hooks.
+ */
+struct monitor_hooks {
+    baseline_capture_fn camera;   /* camera_measure */
+    soil_i2c_measure_fn soil_i2c; /* soil_i2c_measure */
+    clock_now_fn now;             /* time(NULL) */
+    clock_sleep_fn sleep_s;       /* signal-aware sleep */
+    const char *tmp_dir;          /* CAM_TMP_DIR, for stale image cleanup */
+};
+/* NULL restores the real hardware hooks. */
+void monitor_set_hooks(const struct monitor_hooks *h);
+
+/* Current camera / soil health (either pointer may be NULL). */
+void monitor_health(struct sensor_health *camera, struct sensor_health *soil);
+
 void monitor_init(struct monitor_state *m);
-/* `day` disabled -> identical behavior and log lines to before day/night mode. */
+/*
+ * The first call per process takes state/plantsense.lock, removes stale
+ * temp images, reads state/state.txt and logs a RECOVERY line if the last
+ * run ended uncleanly. Every call writes running=1 before the first
+ * capture, the state after every tick, and running=0 on a clean stop.
+ * `day` disabled -> identical tick lines to before day/night mode.
+ */
 enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg,
                                 const struct soil_config *soil_cfg,
                                 const struct daylight_config *day);
+/* Closes the session log and releases the lock. */
 int monitor_close(struct monitor_state *m);
 
 #endif

@@ -270,12 +270,21 @@ int soil_i2c_read(const soil_i2c_ops_t *ops, void *ctx, bool *id_checked,
 int soil_i2c_measure(bool *id_checked, int32_t dry_raw, int32_t wet_raw,
                      struct soil_i2c_reading *out, char *why, size_t why_len)
 {
+    /*
+     * Reinit on every call: the fd is opened here and always closed below,
+     * so after a failure (e.g. the JST connector was pulled) the next tick
+     * reopens the bus. Forgetting id_checked makes that reopen repeat the
+     * hardware ID check, in case something else got plugged in. The caller
+     * retries once per tick, never in a loop.
+     */
     struct soil_i2c_bus bus;
     int rc = soil_i2c_bus_open(&bus, SOIL_I2C_BUS, SOIL_I2C_ADDR, why, why_len);
-    if (rc != SOIL_I2C_OK)
-        return rc;
-    rc = soil_i2c_read(&soil_i2c_linux_ops, &bus, id_checked, dry_raw, wet_raw,
-                       out, why, why_len);
-    soil_i2c_bus_close(&bus);
+    if (rc == SOIL_I2C_OK) {
+        rc = soil_i2c_read(&soil_i2c_linux_ops, &bus, id_checked, dry_raw, wet_raw,
+                           out, why, why_len);
+        soil_i2c_bus_close(&bus);
+    }
+    if (rc != SOIL_I2C_OK && id_checked)
+        *id_checked = false;
     return rc;
 }
