@@ -2,18 +2,34 @@
 
 #include "menu.h"
 
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "camera.h"
 #include "daylight.h"
 #include "exit_codes.h"
 #include "light.h"
 #include "log.h"
+#include "service.h"
 #include "sig.h"
 #include "soil_i2c.h"
+#include "state.h"
 
 enum read_result { READ_OK, READ_TOO_LONG, READ_EOF };
+
+/*
+ * True when the background monitor (systemd user unit, deploy/install.sh)
+ * is available. Then this menu is its control panel: opening it starts
+ * monitoring, 6 leaves it running, 0 or Ctrl-C stops it. When false
+ * (not installed, e.g. a dev machine), item 5 monitors in this window as
+ * before.
+ */
+static bool g_svc;
+
+#define WATCH_POLL_MS    500
+#define WATCH_TAIL_LINES 10
 
 /* fgets one line; an overlong line is drained and rejected, never split. */
 static enum read_result read_line(char *buf, size_t len)
@@ -56,37 +72,103 @@ static char *day_window(const struct daylight_config *day, char *buf, size_t len
     return buf;
 }
 
+static char *clock_text(int64_t t, const char *fmt, char *buf, size_t len)
+{
+    time_t tt = (time_t)t;
+    struct tm tm;
+    if (!localtime_r(&tt, &tm) || strftime(buf, len, fmt, &tm) == 0)
+        snprintf(buf, len, "?");
+    return buf;
+}
+
+/* "MONITORING since 12-02 16:50 | camera OK | soil LOST | last update 17:10:00" */
+static void status_text(char *buf, size_t len)
+{
+    struct run_state st;
+    char why[160], a[32], b[32];
+    switch (svc_status()) {
+    case SVC_RUNNING:
+        if (state_load(STATE_PATH, &st, why, sizeof why) == STATE_LOADED && st.running
+            && st.started > 0)
+            snprintf(buf, len, "MONITORING since %s | camera %s | soil %s | last update %s",
+                     clock_text(st.started, "%m-%d %H:%M", a, sizeof a),
+                     st.camera_lost ? "LOST" : "OK", st.soil_lost ? "LOST" : "OK",
+                     clock_text(st.last_tick, "%H:%M:%S", b, sizeof b));
+        else
+            snprintf(buf, len, "MONITORING");
+        return;
+    case SVC_STARTING:
+        snprintf(buf, len, "STARTING (or restarting after a crash)");
+        return;
+    case SVC_FAILED:
+        snprintf(buf, len, "MONITOR FAILED: see journalctl --user -u plantsense");
+        return;
+    case SVC_STOPPED:
+        snprintf(buf, len, "NOT MONITORING");
+        return;
+    case SVC_UNAVAILABLE:
+        break;
+    }
+    snprintf(buf, len, "monitor service unreachable");
+}
+
 static void show_menu(const struct config *cfg, const struct soil_config *soil,
                       const struct daylight_config *day)
 {
     char opt[FIXED4_STR_LEN], sopt[FIXED4_STR_LEN], item3[64] = "", win[16], hrs[16];
+    char status[160] = "";
     if (soil->backend == SOIL_BACKEND_I2C)
         snprintf(item3, sizeof item3, " (0-100)   [%s]",
                  fixed4_format(soil->optimal, sopt, sizeof sopt));
-    printf("\n=== plantsense ===\n"
+    if (g_svc) {
+        char s[140];
+        status_text(s, sizeof s);
+        snprintf(status, sizeof status, "  [%s]", s);
+    }
+    printf("\n=== plantsense ===%s\n"
            "1. Set capture interval (seconds)      [%d]\n"
            "2. Set optimal light level (0-100)     [%s]\n"
            "3. Set optimal soil moisture%s\n"
            "4. Show most recent log\n"
-           "5. Start monitoring\n"
-           "6. Exit\n"
+           "%s"
            "7. Calibrate soil sensor\n"
            "8. Set sunrise and sunset              [%s]\n"
            "9. Set optimal light hours per day     [%s h]\n"
+           "%s"
            "> ",
-           cfg->interval_s, fixed4_format(cfg->optimal_light, opt, sizeof opt), item3,
+           status, cfg->interval_s, fixed4_format(cfg->optimal_light, opt, sizeof opt), item3,
+           g_svc ? "5. Watch live readings\n6. Exit (monitoring keeps running)\n"
+                 : "5. Start monitoring\n6. Exit\n",
            day_window(day, win, sizeof win),
-           daylight_format_tenths(day->light_tenths, hrs, sizeof hrs));
+           daylight_format_tenths(day->light_tenths, hrs, sizeof hrs),
+           g_svc ? "0. Exit and stop monitoring\n" : "");
+}
+
+/* Without the service: is some other `plantsense --monitor` holding the lock? */
+static bool other_monitor_running(void)
+{
+    return !monitor_holds_lock() && state_lock_held(LOCK_PATH) == 1;
 }
 
 static void save(const struct config *cfg, const struct soil_config *soil,
                  const struct daylight_config *day)
 {
-    if (config_save_settings(CONFIG_PATH, cfg, soil, day) != CONFIG_OK)
+    if (config_save_settings(CONFIG_PATH, cfg, soil, day) != CONFIG_OK) {
         fprintf(stderr, "ERROR: could not save %s; setting kept for this run only.\n",
                 CONFIG_PATH);
-    else
-        printf("Saved.\n");
+        return;
+    }
+    printf("Saved.\n");
+    char why[160] = "";
+    if (g_svc && svc_status() == SVC_RUNNING) {
+        if (svc_reload(why, sizeof why) == 0)
+            printf("Applied to the running monitor.\n");
+        else
+            fprintf(stderr, "ERROR: could not tell the monitor to reload: %s\n"
+                            "It will use the new setting next time it starts.\n", why);
+    } else if (!g_svc && other_monitor_running()) {
+        printf("Another plantsense --monitor is running; it uses this after a restart.\n");
+    }
 }
 
 /* Returns false on EOF/signal so the caller can shut down. */
@@ -349,8 +431,89 @@ static void show_latest_log(void)
     printf("--- end ---\n");
 }
 
-int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_config *day,
-             struct monitor_state *mon)
+/* Where the last `lines` lines of f begin (looks at most 8 KiB back). */
+static long tail_offset(FILE *f, int lines)
+{
+    char buf[8192];
+    if (fseek(f, 0, SEEK_END) != 0)
+        return 0;
+    long end = ftell(f);
+    if (end <= 0)
+        return 0;
+    long start = end > (long)sizeof buf ? end - (long)sizeof buf : 0;
+    if (fseek(f, start, SEEK_SET) != 0)
+        return 0;
+    size_t n = fread(buf, 1, (size_t)(end - start), f);
+    int seen = 0;
+    for (size_t i = n; i-- > 0;)
+        if (buf[i] == '\n' && i + 1 < n && ++seen == lines)
+            return start + (long)i + 1;
+    return start;
+}
+
+/* Menu 5 with the service: follow the newest session log until Ctrl-C. */
+static bool watch_live(void)
+{
+    char status[140];
+    status_text(status, sizeof status);
+    printf("[%s]\nLive readings. Press Ctrl-C to return to the menu"
+           " (monitoring continues).\n", status);
+    char cur[LOG_PATH_MAX] = "";
+    long off = 0;
+    while (!sig_pending()) {
+        char path[LOG_PATH_MAX];
+        FILE *f = log_find_newest(LOG_DIR, path, sizeof path) == 0 ? fopen(path, "r") : NULL;
+        if (f) {
+            if (strcmp(path, cur) != 0) {  /* first look, or the monitor restarted */
+                printf("--- %s%s ---\n", cur[0] ? "new session: " : "", path);
+                off = cur[0] ? 0 : tail_offset(f, WATCH_TAIL_LINES);
+                memcpy(cur, path, sizeof cur);
+            }
+            char buf[1024];
+            size_t n;
+            if (fseek(f, off, SEEK_SET) == 0)
+                while ((n = fread(buf, 1, sizeof buf, f)) > 0) {
+                    fwrite(buf, 1, n, stdout);
+                    off += (long)n;
+                }
+            fclose(f);
+            fflush(stdout);
+        }
+        struct timespec nap = { 0, WATCH_POLL_MS * 1000L * 1000L };
+        nanosleep(&nap, NULL);  /* EINTR from Ctrl-C ends the wait early */
+    }
+    if (sig_pending() != SIGINT)
+        return false;  /* SIGTERM: leave the menu */
+    sig_clear();
+    printf("\nBack to the menu (monitoring continues).\n");
+    return true;
+}
+
+/* Opening the menu starts the background monitor, or attaches to it. */
+static void attach(void)
+{
+    enum svc_state s = svc_status();
+    g_svc = s != SVC_UNAVAILABLE;
+    if (!g_svc) {
+        printf("Note: the background monitor is not installed (see deploy/install.sh),\n"
+               "so monitoring runs in this window (item 5).\n");
+        return;
+    }
+    if (s == SVC_RUNNING || s == SVC_STARTING) {
+        printf("Monitoring is already running in the background; this menu is attached.\n");
+        return;
+    }
+    char why[160] = "";
+    if (svc_start(why, sizeof why) == 0)
+        printf("Monitoring started in the background. It keeps running if this window\n"
+               "closes; choose 0 (or press Ctrl-C here) to stop it.\n");
+    else
+        fprintf(stderr, "ERROR: could not start the background monitor: %s\n"
+                        "See: journalctl --user -u plantsense\n", why);
+}
+
+static int menu_loop(struct config *cfg, struct soil_config *soil,
+                     struct daylight_config *day, struct monitor_state *mon, bool *stop)
 {
     for (;;) {
         show_menu(cfg, soil, day);
@@ -361,8 +524,10 @@ int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_confi
             return PS_EXIT_OK;  /* EOF, Ctrl-C, or SIGTERM at the menu */
         }
         int choice = 0;
-        if (r == READ_OK && buf[0] >= '1' && buf[0] <= '9' && buf[1] == '\n')
+        if (r == READ_OK && buf[0] >= '0' && buf[0] <= '9' && buf[1] == '\n')
             choice = buf[0] - '0';
+        else
+            choice = -1;
 
         switch (choice) {
         case 1:
@@ -383,13 +548,26 @@ int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_confi
             show_latest_log();
             break;
         case 5:
+            if (g_svc) {
+                if (!watch_live())
+                    return PS_EXIT_OK;
+                break;
+            }
             switch (monitor_run(mon, cfg, soil, day)) {
             case MONITOR_STOPPED:   printf("\nMonitoring stopped.\n"); break;
             case MONITOR_TERMINATE: return PS_EXIT_OK;
-            case MONITOR_E_CAMERA:  return PS_EXIT_CAMERA;
+            case MONITOR_E_CAMERA:  return PS_EXIT_CAMERA;  /* not returned anymore */
             case MONITOR_E_IO:      return PS_EXIT_IO;
+            case MONITOR_E_LOCKED:
+                /* Stay in the menu: settings and logs still work. (--monitor
+                 * exits PS_EXIT_LOCKED instead.) */
+                printf("Another plantsense is already monitoring. Use 4 to see its log.\n");
+                break;
             }
             break;
+        case 0:
+            *stop = true;
+            return PS_EXIT_OK;
         case 6:
             return PS_EXIT_OK;
         case 7:
@@ -405,8 +583,37 @@ int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_confi
                 return PS_EXIT_OK;
             break;
         default:
-            fprintf(stderr, "ERROR: choose 1-9.\n");
+            fprintf(stderr, g_svc ? "ERROR: choose 0-9.\n" : "ERROR: choose 1-9.\n");
             break;
         }
     }
+}
+
+int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_config *day,
+             struct monitor_state *mon)
+{
+    attach();
+    bool stop = false;
+    int code = menu_loop(cfg, soil, day, mon, &stop);
+    if (!g_svc)
+        return code;
+
+    /* Only a deliberate quit stops monitoring: 0, or Ctrl-C. Ctrl-D, a
+     * closed terminal (SIGHUP) or a shutdown (SIGTERM) just leave the menu. */
+    int signo = sig_pending();
+    if (stop || signo == SIGINT) {
+        sig_clear();
+        printf("Stopping monitoring...\n");
+        char why[160] = "";
+        if (svc_stop(why, sizeof why) != 0) {
+            fprintf(stderr, "ERROR: could not stop the background monitor: %s\n", why);
+            return code == PS_EXIT_OK ? PS_EXIT_IO : code;
+        }
+        printf("Monitoring stopped. It stays off, even after a reboot, until you run\n"
+               "./build/plantsense again.\n");
+    } else if (signo != SIGTERM) {
+        printf("Monitoring keeps running in the background. Run ./build/plantsense to\n"
+               "come back, or choose 0 there to stop it.\n");
+    }
+    return code;
 }

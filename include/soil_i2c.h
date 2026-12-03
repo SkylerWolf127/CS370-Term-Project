@@ -106,7 +106,8 @@ int soil_i2c_read(const soil_i2c_ops_t *ops, void *ctx, bool *id_checked,
                   int32_t dry_raw, int32_t wet_raw,
                   struct soil_i2c_reading *out, char *why, size_t why_len);
 
-/* soil_i2c_read on the real bus, opened and closed within the call. */
+/* soil_i2c_read on the real bus, opened and closed within the call. Any
+ * failure clears *id_checked so the next call re-verifies the hardware ID. */
 int soil_i2c_measure(bool *id_checked, int32_t dry_raw, int32_t wet_raw,
                      struct soil_i2c_reading *out, char *why, size_t why_len);
 

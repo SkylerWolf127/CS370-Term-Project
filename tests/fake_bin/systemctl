@@ -1,0 +1,17 @@
+#!/bin/sh
+# Stand-in for `systemctl --user` used by tests/test_service.c. Never touches systemd.
+#   PS_FAKE_SVC_LOAD     LoadState to report (default loaded)
+#   PS_FAKE_SVC_ACTIVE   ActiveState to report (default active)
+#   PS_FAKE_SVC_FAIL     if set, every verb except show exits 1
+#   PS_FAKE_SVC_RECORD   file that receives all arguments, one call per line
+[ -n "$PS_FAKE_SVC_RECORD" ] && printf '%s\n' "$*" >> "$PS_FAKE_SVC_RECORD"
+[ "$1" = "--user" ] || exit 2
+case "$2" in
+    show)
+        printf 'LoadState=%s\nActiveState=%s\n' "${PS_FAKE_SVC_LOAD:-loaded}" \
+            "${PS_FAKE_SVC_ACTIVE:-active}" ;;
+    enable|disable|reload)
+        [ -n "$PS_FAKE_SVC_FAIL" ] && exit 1 ;;
+    *)  exit 2 ;;
+esac
+exit 0

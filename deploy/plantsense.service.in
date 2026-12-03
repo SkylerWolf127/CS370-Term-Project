@@ -1,0 +1,52 @@
+# plantsense background monitor: a per-USER systemd unit. Template:
+# deploy/install.sh fills in @WORKDIR@ and installs it to
+# ~/.config/systemd/user/plantsense.service.
+#
+# You don't start or stop this by hand: ./build/plantsense does it.
+#   Opening the menu     -> systemctl --user enable --now   (starts; armed for boot)
+#   Menu 0 / Ctrl-C      -> systemctl --user disable --now  (SIGTERM: clean exit 0)
+#   Menu 6 / closed tab  -> nothing: monitoring keeps running
+#   Saving a setting     -> systemctl --user reload         (SIGHUP: live reload)
+# Power cut while running: the unit is still enabled, so with lingering
+# (install.sh turns it on) it starts at boot with nobody logged in, and
+# logs a RECOVERY line first.
+#
+# Exit behavior:
+#   - A clean stop (SIGTERM) exits 0 and is NOT restarted.
+#   - A crash, SIGKILL, or any other nonzero exit IS restarted after 5 s.
+#   - Exit codes 2 (bad config), 7 (bad arguments) and 8 (already running),
+#     from include/exit_codes.h, are NOT restarted: a restart can't fix them.
+#
+# No After=time-sync.target: a user manager can't order against system
+# units. Instead plantsense itself waits up to CLOCK_WAIT_MAX_S (120 s) at
+# start if the clock is behind the last saved tick (the stale-clock-after-
+# power-cut case), and logs EVENT clock=BEHIND/STEPPED otherwise.
+
+[Unit]
+Description=plantsense plant light and soil monitor
+# Never stop retrying: an unattended monitor should not give up after a burst of crashes.
+StartLimitIntervalSec=0
+
+[Service]
+# The process stays in the foreground; systemd tracks it directly.
+Type=simple
+# plantsense.conf, logs/ and state/ are relative to this directory.
+WorkingDirectory=@WORKDIR@
+# Headless mode: no menu, never reads stdin.
+ExecStart=@WORKDIR@/build/plantsense --monitor
+# SIGHUP makes the monitor reread plantsense.conf between ticks.
+ExecReload=/bin/kill -HUP $MAINPID
+# Restart after crashes, signals and nonzero exits, but not after a clean exit 0.
+Restart=on-failure
+# Brief pause so a hard failure doesn't spin the CPU.
+RestartSec=5
+# Kill every process in the unit's cgroup (rpicam-still, gpioget) on stop: no leftovers.
+KillMode=control-group
+# SIGTERM aborts an in-flight capture promptly; 20 s covers the 15 s camera timeout.
+TimeoutStopSec=20
+# Config invalid (2), usage (7), already running (8): restarting cannot fix these.
+RestartPreventExitStatus=2 7 8
+
+[Install]
+# Start with the user's manager, which lingering starts at boot.
+WantedBy=default.target

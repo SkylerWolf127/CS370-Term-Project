@@ -6,6 +6,11 @@
 
 #include "light.h"
 
+/* Temp images: mkstemp(CAM_TMP_DIR "/" CAM_TMP_PREFIX "XXXXXX"). */
+#define CAM_TMP_DIR    "/tmp"
+#define CAM_TMP_PREFIX "plantsense_"
+#define CAM_TMP_RANDOM 6  /* mkstemp's XXXXXX */
+
 /* Found via PATH (execvp), so tests can substitute a fake. */
 #define CAM_PROGRAM "rpicam-still"
 
@@ -51,5 +56,13 @@ enum cam_status {
 int camera_measure(fixed4_t *level, int timeout_ms,
                    const volatile sig_atomic_t *abort_flag,
                    char *why, size_t why_len);
+
+/*
+ * Delete temp images a crash or power cut left behind in `dir`: regular
+ * files we own named CAM_TMP_PREFIX + exactly CAM_TMP_RANDOM characters.
+ * Anything else (e.g. /tmp/plantsense_fault_camera) is left alone.
+ * Call only while holding the instance lock. Returns how many were removed.
+ */
+int camera_cleanup_stale(const char *dir);
 
 #endif

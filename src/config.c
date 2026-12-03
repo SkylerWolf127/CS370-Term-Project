@@ -3,10 +3,13 @@
 #include "config.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "durable.h"
 
 void config_defaults(struct config *cfg)
 {
@@ -207,51 +210,61 @@ int config_load(const char *path, struct config *cfg, char *why, size_t why_len)
     return config_load_settings(path, cfg, NULL, NULL, why, why_len);
 }
 
+/* Append to a fixed buffer; *bad is set if anything doesn't fit. */
+static void put(char *buf, size_t len, size_t *used, int *bad, const char *fmt, ...)
+{
+    if (*bad)
+        return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + *used, len - *used, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= len - *used)
+        *bad = 1;
+    else
+        *used += (size_t)n;
+}
+
+/*
+ * Atomic via durable_replace (temp file, fsync, rename, fsync dir), so a
+ * power cut mid-save leaves either the old or the new complete file.
+ */
 int config_save_settings(const char *path, const struct config *cfg,
                          const struct soil_config *soil, const struct daylight_config *day)
 {
-    char tmp[512];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp)
-        return CONFIG_E_IO;
-
-    FILE *f = fopen(tmp, "w");
-    if (!f)
-        return CONFIG_E_IO;
+    char out[1024];
+    size_t used = 0;
+    int bad = 0;
     char level[FIXED4_STR_LEN], sopt[FIXED4_STR_LEN];
-    int bad = fprintf(f, "# plantsense settings\ninterval_seconds=%d\noptimal_light=%s\n",
-                      cfg->interval_s,
-                      fixed4_format(cfg->optimal_light, level, sizeof level)) < 0;
+    put(out, sizeof out, &used, &bad,
+        "# plantsense settings\ninterval_seconds=%d\noptimal_light=%s\n",
+        cfg->interval_s, fixed4_format(cfg->optimal_light, level, sizeof level));
     if (soil) {
         /* See header: anything load_all would reject is omitted, not written. */
-        bad |= fprintf(f, "soil_backend=%s\n",
-                       soil->backend == SOIL_BACKEND_GPIO ? "gpio" : "i2c") < 0;
+        put(out, sizeof out, &used, &bad, "soil_backend=%s\n",
+            soil->backend == SOIL_BACKEND_GPIO ? "gpio" : "i2c");
         if (soil->optimal >= 0 && soil->optimal <= LIGHT_LEVEL_MAX)
-            bad |= fprintf(f, "soil_optimal=%s\n",
-                           fixed4_format(soil->optimal, sopt, sizeof sopt)) < 0;
+            put(out, sizeof out, &used, &bad, "soil_optimal=%s\n",
+                fixed4_format(soil->optimal, sopt, sizeof sopt));
         if (soil->dry_raw >= 0 && soil->wet_raw > soil->dry_raw
             && soil->wet_raw <= CONFIG_SOIL_RAW_MAX)
-            bad |= fprintf(f, "soil_dry_raw=%d\nsoil_wet_raw=%d\n",
-                           (int)soil->dry_raw, (int)soil->wet_raw) < 0;
+            put(out, sizeof out, &used, &bad, "soil_dry_raw=%d\nsoil_wet_raw=%d\n",
+                (int)soil->dry_raw, (int)soil->wet_raw);
     }
     if (day) {
         char a[8], b[8], h[16];
         if (day->light_tenths >= LIGHT_HOURS_MIN_TENTHS
             && day->light_tenths <= LIGHT_HOURS_MAX_TENTHS)
-            bad |= fprintf(f, "light_hours=%s\n",
-                           daylight_format_tenths(day->light_tenths, h, sizeof h)) < 0;
+            put(out, sizeof out, &used, &bad, "light_hours=%s\n",
+                daylight_format_tenths(day->light_tenths, h, sizeof h));
         if (day->enabled && day->sunrise_min >= 0 && day->sunset_min > day->sunrise_min
             && day->sunset_min < DAY_MINUTES)
-            bad |= fprintf(f, "sunrise=%s\nsunset=%s\n",
-                           daylight_format_hhmm(day->sunrise_min, a, sizeof a),
-                           daylight_format_hhmm(day->sunset_min, b, sizeof b)) < 0;
+            put(out, sizeof out, &used, &bad, "sunrise=%s\nsunset=%s\n",
+                daylight_format_hhmm(day->sunrise_min, a, sizeof a),
+                daylight_format_hhmm(day->sunset_min, b, sizeof b));
     }
-    bad |= fflush(f) != 0;
-    bad |= fsync(fileno(f)) != 0;
-    bad |= fclose(f) != 0;
-    if (bad || rename(tmp, path) != 0) {
-        unlink(tmp);
+    if (bad || durable_replace(path, out, used) != 0)
         return CONFIG_E_IO;
-    }
     return CONFIG_OK;
 }
 

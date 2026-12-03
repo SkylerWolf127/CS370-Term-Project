@@ -6,21 +6,74 @@
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "camera.h"
 #include "sig.h"
 #include "soil.h"
 #include "soil_i2c.h"
+#include "state.h"
 
 #define NAP_MS 200  /* bounds how long a signal can go unnoticed while idle */
 
 /*
  * Today's light total. File-scope (not in struct monitor_state, which stays
- * unchanged) so it survives Ctrl-C -> menu -> monitor again. Not persisted
- * to disk: a fresh start mid-day begins at zero.
+ * unchanged) so it survives Ctrl-C -> menu -> monitor again. Saved in
+ * state/state.txt and restored at start when the date matches and the
+ * clock is sane.
  */
 static struct daylight_state g_day;
+
+/*
+ * Sensor health. Deliberately no exit-on-failure and no reboot
+ * escalation: restarting would not reconnect a cable. A LOST sensor is
+ * logged once, retried once per tick, and the other sensor keeps going.
+ */
+static struct sensor_health g_cam, g_soil;
+
+static bool g_started;      /* lock taken and recovery done this process */
+static int g_lock_fd = -1;
+static int64_t g_prev_tick; /* 0: no tick yet this monitor_run */
+static bool g_state_warned; /* state write failure already reported */
+static time_t g_session_start; /* when this process's session log was opened */
+
+/* Sleep up to `seconds`, waking early for a signal. */
+static void wait_interval(int seconds)
+{
+    struct timespec start, now;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (;;) {
+        if (sig_pending() || sig_reload_pending())  /* a reload applies right away */
+            return;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long ms = (now.tv_sec - start.tv_sec) * 1000LL
+                     + (now.tv_nsec - start.tv_nsec) / 1000000;
+        if (ms >= seconds * 1000LL)
+            return;
+        struct timespec nap = { 0, NAP_MS * 1000L * 1000L };
+        nanosleep(&nap, NULL);
+    }
+}
+
+static time_t real_now(void) { return time(NULL); }
+
+#define REAL_HOOKS { camera_measure, soil_i2c_measure, real_now, wait_interval, CAM_TMP_DIR }
+static struct monitor_hooks g_hooks = REAL_HOOKS;
+
+void monitor_set_hooks(const struct monitor_hooks *h)
+{
+    static const struct monitor_hooks real = REAL_HOOKS;
+    g_hooks = h ? *h : real;
+}
+
+void monitor_health(struct sensor_health *camera, struct sensor_health *soil)
+{
+    if (camera)
+        *camera = g_cam;
+    if (soil)
+        *soil = g_soil;
+}
 
 /* The only place day/night mode reads the clock. */
 static struct daylight_clock local_clock(time_t now)
@@ -41,55 +94,267 @@ void monitor_init(struct monitor_state *m)
     light_stats_init(&m->stats);
     m->soil_id_checked = false;
     daylight_state_init(&g_day);
+    health_init(&g_cam);
+    health_init(&g_soil);
+    g_started = false;
+    g_prev_tick = 0;
+    g_state_warned = false;
+}
+
+bool monitor_holds_lock(void)
+{
+    return g_lock_fd >= 0;
 }
 
 int monitor_close(struct monitor_state *m)
 {
+    state_unlock(&g_lock_fd);
+    g_started = false;
     if (!m->log_open)
         return 0;
     m->log_open = false;
     return log_close(&m->log);
 }
 
-/* Sleep up to `seconds`, waking early for a signal. */
-static void wait_interval(int seconds)
-{
-    struct timespec start, now;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-    for (;;) {
-        if (sig_pending())
-            return;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long ms = (now.tv_sec - start.tv_sec) * 1000LL
-                     + (now.tv_nsec - start.tv_nsec) / 1000000;
-        if (ms >= seconds * 1000LL)
-            return;
-        struct timespec nap = { 0, NAP_MS * 1000L * 1000L };
-        nanosleep(&nap, NULL);
-    }
-}
-
 static int emit(struct monitor_state *m, const char *line)
 {
     puts(line);
-    if (log_write_line(&m->log, line) != 0) {
+    int rc = log_write_line(&m->log, line);
+    if (rc < 0) {
         fprintf(stderr, "ERROR: writing %s: %s\n", m->log.path, strerror(errno));
         return -1;
+    }
+    if (rc > 0) {
+        /* Not fatal: the line reached the kernel, it just may not survive a
+         * power cut. Say so on the terminal and in the log itself. */
+        int e = errno;
+        fprintf(stderr, "ERROR: fsync %s failed: %s\n", m->log.path, strerror(e));
+        char text[160], note[LOG_LINE_MAX];
+        snprintf(text, sizeof text, "ERROR fsync failed: %s", strerror(e));
+        log_format_note(note, sizeof note, g_hooks.now(), text);
+        if (log_write_line(&m->log, note) < 0)
+            return -1;
     }
     return 0;
 }
 
-enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg,
-                                const struct soil_config *soil_cfg,
-                                const struct daylight_config *day)
+static void save_state(const struct monitor_state *m, bool running, time_t tick)
 {
-    if (!m->log_open) {
-        if (log_open(&m->log, LOG_DIR, time(NULL)) != 0) {
-            fprintf(stderr, "ERROR: cannot open session log in %s/: %s\n",
-                    LOG_DIR, strerror(errno));
-            return MONITOR_E_IO;
+    struct run_state st = {
+        .running = running,
+        .last_tick = (int64_t)tick,
+        .light_date = g_day.date,
+        .light_today_s = g_day.today_s,
+        .light_summary_done = g_day.summary_done,
+        .started = (int64_t)g_session_start,
+        .camera_lost = g_cam.state == SENSOR_LOST,
+        .soil_lost = g_soil.state == SENSOR_LOST,
+    };
+    const char *base = strrchr(m->log.path, '/');
+    base = base ? base + 1 : m->log.path;
+    size_t n = strlen(base);  /* "session_YYYYMMDD_HHMMSS.txt": always fits */
+    if (n < sizeof st.session)
+        memcpy(st.session, base, n + 1);
+    if (state_save(STATE_PATH, &st) != 0) {
+        if (!g_state_warned)
+            fprintf(stderr, "WARNING: cannot write %s: %s (will keep trying)\n",
+                    STATE_PATH, strerror(errno));
+        g_state_warned = true;
+    } else {
+        g_state_warned = false;
+    }
+}
+
+static enum monitor_result stop_result(void)
+{
+    int signo = sig_pending();
+    sig_clear();
+    return signo == SIGTERM ? MONITOR_TERMINATE : MONITOR_STOPPED;
+}
+
+/*
+ * Once per process: lock, clean up, read the previous run's state, check
+ * the clock, open the session log and write the RECOVERY line if needed.
+ * Returns 0 to carry on, else -1 with *res set.
+ */
+static int startup(struct monitor_state *m, const struct daylight_config *day,
+                   enum monitor_result *res)
+{
+    if (mkdir(STATE_DIR, 0755) != 0 && errno != EEXIST) {
+        fprintf(stderr, "ERROR: cannot create %s/: %s\n", STATE_DIR, strerror(errno));
+        *res = MONITOR_E_IO;
+        return -1;
+    }
+    int lr = state_lock(LOCK_PATH, &g_lock_fd);
+    if (lr == 1) {
+        fprintf(stderr, "plantsense is already running\n");
+        *res = MONITOR_E_LOCKED;
+        return -1;
+    }
+    if (lr != 0) {
+        fprintf(stderr, "ERROR: cannot lock %s: %s\n", LOCK_PATH, strerror(errno));
+        *res = MONITOR_E_IO;
+        return -1;
+    }
+    /* Safe only now: with the lock held, no other instance owns those files. */
+    int stale = camera_cleanup_stale(g_hooks.tmp_dir);
+
+    struct run_state prev;
+    char why[160] = "";
+    enum state_load_result ls = state_load(STATE_PATH, &prev, why, sizeof why);
+    if (ls == STATE_CORRUPT)
+        fprintf(stderr, "WARNING: %s; previous run state unknown.\n", why);
+
+    bool clock_ok = true;
+    int64_t behind = 0;
+    if (ls == STATE_LOADED && (int64_t)g_hooks.now() < prev.last_tick) {
+        printf("Clock is behind the last recorded tick; waiting up to %d s for it...\n",
+               CLOCK_WAIT_MAX_S);
+        switch (clock_wait_sane(prev.last_tick, CLOCK_WAIT_MAX_S, g_hooks.now,
+                                g_hooks.sleep_s, sig_flag(), &behind)) {
+        case CLOCK_STOPPED:
+            *res = stop_result();
+            return -1;
+        case CLOCK_BEHIND:
+            clock_ok = false;
+            break;
+        case CLOCK_OK:
+            break;
         }
-        m->log_open = true;
+    }
+
+    time_t now = g_hooks.now();
+    char light[64] = "";
+    if (ls == STATE_LOADED) {
+        if (!day->enabled) {
+            snprintf(light, sizeof light, "reset(day/night mode off)");
+        } else if (!clock_ok) {
+            snprintf(light, sizeof light, "reset(clock behind)");
+        } else if (prev.light_date == 0 || prev.light_date != local_clock(now).date) {
+            snprintf(light, sizeof light, "reset(date changed)");
+        } else {
+            /* light_date is only ever set by a daytime tick on that date. */
+            g_day.date = prev.light_date;
+            g_day.today_s = prev.light_today_s;
+            g_day.had_day_tick = true;
+            g_day.summary_done = prev.light_summary_done;
+            char h[16];
+            snprintf(light, sizeof light, "restored(%sh)",
+                     daylight_format_tenths(daylight_seconds_to_tenths(g_day.today_s),
+                                            h, sizeof h));
+        }
+    }
+
+    if (log_open(&m->log, LOG_DIR, now) != 0) {
+        fprintf(stderr, "ERROR: cannot open session log in %s/: %s\n",
+                LOG_DIR, strerror(errno));
+        *res = MONITOR_E_IO;
+        return -1;
+    }
+    m->log_open = true;
+    g_session_start = now;
+
+    char line[LOG_LINE_MAX];
+    if (ls == STATE_LOADED && prev.running) {
+        char old[LOG_PATH_MAX + STATE_SESSION_MAX];
+        snprintf(old, sizeof old, "%s/%s", LOG_DIR, prev.session);
+        log_format_recovery(line, sizeof line, now, prev.last_tick, prev.session,
+                            (int64_t)now - prev.last_tick, light,
+                            state_ends_with_newline(old) == 0);
+        if (emit(m, line) != 0)
+            goto io;
+    }
+    if (ls == STATE_CORRUPT) {
+        char text[200];
+        snprintf(text, sizeof text, "WARNING state unknown: %s", why);
+        log_format_note(line, sizeof line, now, text);
+        if (emit(m, line) != 0)
+            goto io;
+    }
+    if (!clock_ok) {
+        log_format_event_clock(line, sizeof line, now, "BEHIND", behind);
+        if (emit(m, line) != 0)
+            goto io;
+    }
+    if (stale > 0) {
+        char text[128];
+        snprintf(text, sizeof text, "CLEANUP removed %d stale temp image(s) from %s",
+                 stale, g_hooks.tmp_dir);
+        log_format_note(line, sizeof line, now, text);
+        if (emit(m, line) != 0)
+            goto io;
+    }
+    g_started = true;
+    return 0;
+io:
+    *res = MONITOR_E_IO;
+    return -1;
+}
+
+/* Feed one tick into a sensor's health; emit its event line, if any. */
+static int track(struct monitor_state *m, struct sensor_health *h, const char *name,
+                 bool ok, time_t now, const char *reason)
+{
+    int64_t down = 0;
+    char line[LOG_LINE_MAX];
+    switch (health_update(h, ok, now, reason, &down)) {
+    case HEALTH_NONE:
+        return 0;
+    case HEALTH_LOST:
+        log_format_event_lost(line, sizeof line, now, name, h->fails, h->reason);
+        break;
+    case HEALTH_RECOVERED:
+        log_format_event_recovered(line, sizeof line, now, name, down);
+        break;
+    }
+    return emit(m, line);
+}
+
+/*
+ * SIGHUP (systemctl --user reload plantsense): reread plantsense.conf. A bad
+ * file is logged and ignored, so a typo never stops monitoring.
+ */
+static int reload(struct monitor_state *m, struct config *cfg, struct soil_config *soil,
+                  struct daylight_config *day)
+{
+    struct config c;
+    struct soil_config s;
+    struct daylight_config d;
+    char why[160] = "", text[240], line[LOG_LINE_MAX];
+    if (config_load_settings(CONFIG_PATH, &c, &s, &d, why, sizeof why) != CONFIG_OK) {
+        snprintf(text, sizeof text, "CONFIG reload failed: %s; keeping previous settings", why);
+    } else {
+        *cfg = c;
+        *soil = s;
+        *day = d;
+        char opt[FIXED4_STR_LEN], a[8], b[8], win[20] = "off";
+        if (d.enabled)
+            snprintf(win, sizeof win, "%s-%s", daylight_format_hhmm(d.sunrise_min, a, sizeof a),
+                     daylight_format_hhmm(d.sunset_min, b, sizeof b));
+        snprintf(text, sizeof text, "CONFIG reloaded interval=%d optimal=%s soil_backend=%s day=%s",
+                 c.interval_s, fixed4_format(c.optimal_light, opt, sizeof opt),
+                 s.backend == SOIL_BACKEND_GPIO ? "gpio" : "i2c", win);
+    }
+    log_format_note(line, sizeof line, g_hooks.now(), text);
+    return emit(m, line);
+}
+
+enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg_in,
+                                const struct soil_config *soil_in,
+                                const struct daylight_config *day_in)
+{
+    /* Local copies, so a reload can replace them mid-run. */
+    struct config cfg_v = *cfg_in;
+    struct soil_config soil_v = *soil_in;
+    struct daylight_config day_v = *day_in;
+    const struct config *cfg = &cfg_v;
+    const struct soil_config *soil_cfg = &soil_v;
+    const struct daylight_config *day = &day_v;
+
+    if (!g_started) {
+        enum monitor_result res;
+        if (startup(m, day, &res) != 0)
+            return res;
     }
 
     char opt[FIXED4_STR_LEN];
@@ -100,21 +365,32 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
     if (day->enabled) {
         /* A wrong clock is a failure mode of this feature: record what we see. */
         char line[LOG_LINE_MAX];
-        log_format_clock(line, sizeof line, time(NULL));
+        log_format_clock(line, sizeof line, g_hooks.now());
         if (emit(m, line) != 0)
             return MONITOR_E_IO;
     }
+    save_state(m, true, g_hooks.now());  /* running=1 before the first capture */
+    g_prev_tick = 0;  /* time spent at the menu is not a clock step */
 
-    int failures = 0;
     for (;;) {
         if (sig_pending())
             break;
+        if (sig_take_reload() && reload(m, &cfg_v, &soil_v, &day_v) != 0)
+            return MONITOR_E_IO;
 
         fixed4_t level = 0;
         char why[160];
         char line[LOG_LINE_MAX];
-        int rc = camera_measure(&level, CAM_TIMEOUT_MS, sig_flag(), why, sizeof why);
-        time_t now = time(NULL);
+        int rc = g_hooks.camera(&level, CAM_TIMEOUT_MS, sig_flag(), why, sizeof why);
+        time_t now = g_hooks.now();
+
+        if (g_prev_tick != 0 && clock_stepped(g_prev_tick, now, cfg->interval_s)) {
+            log_format_event_clock(line, sizeof line, now, "STEPPED",
+                                   (int64_t)now - g_prev_tick);
+            if (emit(m, line) != 0)
+                return MONITOR_E_IO;
+        }
+        g_prev_tick = now;
 
         /* Day/night mode adds daytime readings to the average itself. */
         if (rc == CAM_OK && !day->enabled && light_stats_add(&m->stats, level) != 0) {
@@ -129,13 +405,11 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             rc = CAM_E_IMAGE;
         }
         if (rc == CAM_OK && day->enabled) {
-            failures = 0;
             fixed4_t avg;
             bool have_avg = light_stats_avg(&m->stats, &avg) == 0;
             log_format_reading_str(line, sizeof line, now, level, have_avg ? &avg : NULL,
                                    daylight_verdict_str(dt.verdict));
         } else if (rc == CAM_OK) {
-            failures = 0;
             fixed4_t avg = level;
             light_stats_avg(&m->stats, &avg);  /* count >= 1 here */
             log_format_reading(line, sizeof line, now, level, avg,
@@ -145,20 +419,27 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         }
 
         /* Independent of the camera: either sensor can fail alone. */
+        bool soil_ok, soil_aborted;
+        char swhy[128];
         if (soil_cfg->backend == SOIL_BACKEND_GPIO) {
             soil_state_t soil = SOIL_WET;
             int soil_rc = soil_read(&soil_gpioget_ops, &soil);
             log_append_soil(line, sizeof line, soil_rc, soil);
+            soil_ok = soil_rc == SOIL_OK;
+            soil_aborted = soil_rc == SOIL_E_ABORTED;
+            snprintf(swhy, sizeof swhy, "%s", soil_strerror(soil_rc));
         } else {
             struct soil_i2c_reading r;
-            char swhy[128];
-            if (soil_i2c_measure(&m->soil_id_checked, soil_cfg->dry_raw, soil_cfg->wet_raw,
-                                 &r, swhy, sizeof swhy) == SOIL_I2C_OK)
+            int soil_rc = g_hooks.soil_i2c(&m->soil_id_checked, soil_cfg->dry_raw,
+                                           soil_cfg->wet_raw, &r, swhy, sizeof swhy);
+            if (soil_rc == SOIL_I2C_OK)
                 log_append_soil_i2c(line, sizeof line, NULL, &r,
                                     soil_i2c_verdict(r.moisture, soil_cfg->optimal,
                                                      SOIL_I2C_DEADBAND));
             else
                 log_append_soil_i2c(line, sizeof line, swhy, NULL, NULL);
+            soil_ok = soil_rc == SOIL_I2C_OK;
+            soil_aborted = soil_rc == SOIL_I2C_E_ABORTED;
         }
         /* Failure lines get no daylight fields; the tick still counted as zero. */
         if (day->enabled && rc == CAM_OK)
@@ -173,16 +454,19 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         if (emit(m, line) != 0)
             return MONITOR_E_IO;
 
+        /* Our own Ctrl-C/SIGTERM is not a sensor fault. */
+        if (rc != CAM_E_ABORTED
+            && track(m, &g_cam, "camera", rc == CAM_OK, now, why) != 0)
+            return MONITOR_E_IO;
+        if (!soil_aborted && track(m, &g_soil, "soil", soil_ok, now, swhy) != 0)
+            return MONITOR_E_IO;
+        save_state(m, true, now);
+
         if (rc == CAM_E_ABORTED)
             break;
-        if (rc != CAM_OK && ++failures >= MONITOR_MAX_CAMERA_FAILURES) {
-            fprintf(stderr, "ERROR: %d captures failed in a row; giving up.\n", failures);
-            return MONITOR_E_CAMERA;
-        }
-        wait_interval(cfg->interval_s);
+        g_hooks.sleep_s(cfg->interval_s);
     }
 
-    int signo = sig_pending();
-    sig_clear();
-    return signo == SIGTERM ? MONITOR_TERMINATE : MONITOR_STOPPED;
+    save_state(m, false, g_hooks.now());  /* clean stop: running=0 */
+    return stop_result();
 }

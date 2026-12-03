@@ -11,7 +11,9 @@
  *
  * Limitations (by design, documented here so nobody is surprised):
  *  - Trusts the Pi's local clock. A wrong clock means wrong day/night.
- *  - No persistence: starting mid-day begins today's total at zero.
+ *  - Persistence: the monitor saves today's total in state/state.txt and
+ *    restores it after a restart only if the date matches and the clock
+ *    passed its sanity check; otherwise it starts at zero.
  *  - A missed or failed tick counts as zero light.
  *  - Overnight windows (sunset before sunrise) are not supported.
  *  - "Too much light" is not judged in this mode.
