@@ -36,6 +36,7 @@ static bool g_started;      /* lock taken and recovery done this process */
 static int g_lock_fd = -1;
 static int64_t g_prev_tick; /* 0: no tick yet this monitor_run */
 static bool g_state_warned; /* state write failure already reported */
+static time_t g_session_start; /* when this process's session log was opened */
 
 /* Sleep up to `seconds`, waking early for a signal. */
 static void wait_interval(int seconds)
@@ -43,7 +44,7 @@ static void wait_interval(int seconds)
     struct timespec start, now;
     clock_gettime(CLOCK_MONOTONIC, &start);
     for (;;) {
-        if (sig_pending())
+        if (sig_pending() || sig_reload_pending())  /* a reload applies right away */
             return;
         clock_gettime(CLOCK_MONOTONIC, &now);
         long long ms = (now.tv_sec - start.tv_sec) * 1000LL
@@ -145,6 +146,9 @@ static void save_state(const struct monitor_state *m, bool running, time_t tick)
         .light_date = g_day.date,
         .light_today_s = g_day.today_s,
         .light_summary_done = g_day.summary_done,
+        .started = (int64_t)g_session_start,
+        .camera_lost = g_cam.state == SENSOR_LOST,
+        .soil_lost = g_soil.state == SENSOR_LOST,
     };
     const char *base = strrchr(m->log.path, '/');
     base = base ? base + 1 : m->log.path;
@@ -248,6 +252,7 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
         return -1;
     }
     m->log_open = true;
+    g_session_start = now;
 
     char line[LOG_LINE_MAX];
     if (ls == STATE_LOADED && prev.running) {
@@ -305,10 +310,47 @@ static int track(struct monitor_state *m, struct sensor_health *h, const char *n
     return emit(m, line);
 }
 
-enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg,
-                                const struct soil_config *soil_cfg,
-                                const struct daylight_config *day)
+/*
+ * SIGHUP (systemctl --user reload plantsense): reread plantsense.conf. A bad
+ * file is logged and ignored, so a typo never stops monitoring.
+ */
+static int reload(struct monitor_state *m, struct config *cfg, struct soil_config *soil,
+                  struct daylight_config *day)
 {
+    struct config c;
+    struct soil_config s;
+    struct daylight_config d;
+    char why[160] = "", text[240], line[LOG_LINE_MAX];
+    if (config_load_settings(CONFIG_PATH, &c, &s, &d, why, sizeof why) != CONFIG_OK) {
+        snprintf(text, sizeof text, "CONFIG reload failed: %s; keeping previous settings", why);
+    } else {
+        *cfg = c;
+        *soil = s;
+        *day = d;
+        char opt[FIXED4_STR_LEN], a[8], b[8], win[20] = "off";
+        if (d.enabled)
+            snprintf(win, sizeof win, "%s-%s", daylight_format_hhmm(d.sunrise_min, a, sizeof a),
+                     daylight_format_hhmm(d.sunset_min, b, sizeof b));
+        snprintf(text, sizeof text, "CONFIG reloaded interval=%d optimal=%s soil_backend=%s day=%s",
+                 c.interval_s, fixed4_format(c.optimal_light, opt, sizeof opt),
+                 s.backend == SOIL_BACKEND_GPIO ? "gpio" : "i2c", win);
+    }
+    log_format_note(line, sizeof line, g_hooks.now(), text);
+    return emit(m, line);
+}
+
+enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg_in,
+                                const struct soil_config *soil_in,
+                                const struct daylight_config *day_in)
+{
+    /* Local copies, so a reload can replace them mid-run. */
+    struct config cfg_v = *cfg_in;
+    struct soil_config soil_v = *soil_in;
+    struct daylight_config day_v = *day_in;
+    const struct config *cfg = &cfg_v;
+    const struct soil_config *soil_cfg = &soil_v;
+    const struct daylight_config *day = &day_v;
+
     if (!g_started) {
         enum monitor_result res;
         if (startup(m, day, &res) != 0)
@@ -333,6 +375,8 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
     for (;;) {
         if (sig_pending())
             break;
+        if (sig_take_reload() && reload(m, &cfg_v, &soil_v, &day_v) != 0)
+            return MONITOR_E_IO;
 
         fixed4_t level = 0;
         char why[160];

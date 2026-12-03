@@ -1,7 +1,9 @@
 # plantsense fault-injection procedures (M4)
 
-Run these on the Pi with plantsense installed as a service
-(`sudo deploy/install.sh`). All paths are relative to the repo root.
+Run these on the Pi after `deploy/install.sh` (as your normal user), with
+monitoring started by opening `./build/plantsense`. Leave it running with
+menu item 6, or keep the menu open on item 5 ("Watch live readings") to see
+each step happen. All paths are relative to the repo root.
 Timestamps below are examples. `<ts>` means the ISO time of that tick.
 
 > **Never unplug the camera's CSI ribbon cable while the Pi is powered.**
@@ -11,10 +13,10 @@ Timestamps below are examples. `<ts>` means the ISO time of that tick.
 Handy commands for every procedure:
 
 ```sh
-journalctl -u plantsense -f                 # terminal output + systemd events
+journalctl --user -u plantsense -f          # terminal output + systemd events
 tail -f "$(ls -1 logs/session_*.txt | tail -1)"   # the newest session log
 cat state/state.txt                         # durable run state
-systemctl show plantsense -p MainPID -p NRestarts -p ExecMainStatus
+systemctl --user show plantsense -p MainPID -p NRestarts -p ExecMainStatus
 ```
 
 `SENSOR_LOST_AFTER` is 3, so a sensor goes LOST on its 3rd failed tick in a
@@ -25,7 +27,7 @@ row. With the default 60 s interval that is about 2-3 minutes.
 ## 0. One-time: route rpicam-still through the fault wrapper
 
 ```sh
-sudo systemctl edit plantsense
+systemctl --user edit plantsense
 ```
 
 Put this between the comment markers, using your real repo path:
@@ -35,10 +37,11 @@ Put this between the comment markers, using your real repo path:
 Environment=PATH=/home/<user>/CS370-Term-Project/scripts/fault/fake-bin:/usr/local/bin:/usr/bin:/bin
 ```
 
-Then run `sudo systemctl restart plantsense`. While
+Then run `systemctl --user restart plantsense`. While
 `/tmp/plantsense_fault_camera` does not exist, the wrapper just runs the
 real `/usr/bin/rpicam-still`, so normal readings continue. To remove it
-afterwards, run `sudo systemctl revert plantsense`.
+afterwards, run `systemctl --user revert plantsense`, then
+`systemctl --user restart plantsense`.
 
 ---
 
@@ -99,9 +102,9 @@ never exits.
 ## 4. kill -9 via systemctl
 
 ```sh
-sudo systemctl kill -s SIGKILL plantsense
+systemctl --user kill -s SIGKILL plantsense
 sleep 7
-systemctl show plantsense -p NRestarts     # went up by 1
+systemctl --user show plantsense -p NRestarts     # went up by 1
 ```
 
 Expected:
@@ -116,9 +119,11 @@ Expected:
 - `pgrep rpicam-still` shows nothing left over from the killed run:
   PDEATHSIG plus `KillMode=control-group` clean it up.
 
-Compare with a clean stop, `sudo systemctl stop plantsense`. That exits
-0, is not restarted, leaves `running=0` in `state/state.txt`, and the next
-`sudo systemctl start plantsense` logs no RECOVERY line.
+Compare with a clean stop: open `./build/plantsense` and choose 0 (or
+press Ctrl-C at the menu). That exits 0, is not restarted, leaves
+`running=0` in `state/state.txt`, and disables the unit so it stays off
+after a reboot. The next time you open `./build/plantsense`, monitoring
+starts again with no RECOVERY line.
 
 ## 5. sysrq-trigger reboot (crash without a clean shutdown)
 
@@ -129,7 +134,8 @@ echo 1 | sudo tee /proc/sys/kernel/sysrq
 echo b | sudo tee /proc/sysrq-trigger
 ```
 
-After it boots, the service starts by itself (no login needed). Expect:
+After it boots, the monitor starts by itself (no login needed: install.sh
+turned on lingering). Opening `./build/plantsense` reattaches to it. Expect:
 
 - A RECOVERY line as the first line of the new session.
 - If the last write was cut off: `partial_last_line=yes` on that line.
@@ -150,12 +156,12 @@ one at a time, so at most the line in flight is lost or partial.
 
 ---
 
-### What a clean stop vs. a crash looks like to systemd
+### What a clean stop vs. a crash looks like
 
 | Event                     | Exit          | Restarted? | `running=` after |
 |---------------------------|---------------|------------|------------------|
-| `systemctl stop` (SIGTERM) | 0            | no         | 0                |
-| Ctrl-C / SIGINT           | 0             | no         | 0                |
+| menu 0 or Ctrl-C at menu  | 0 (SIGTERM)   | no; off at boot too | 0       |
+| menu 6, Ctrl-D, tab closed | monitor keeps running | n/a | 1 (unchanged) |
 | SIGKILL / crash           | signal        | yes, 5 s   | 1 (RECOVERY next)|
 | bad `plantsense.conf`     | 2             | no         | unchanged        |
 | bad arguments             | 7             | no         | unchanged        |

@@ -136,12 +136,30 @@ static void test_state_roundtrip(void)
     CHECK(got.light_summary_done);
     CHECK(access(STATE ".tmp", F_OK) != 0);  /* no temp left behind */
 
-    /* Unknown keys are ignored. */
+    /* Optional status keys round-trip... */
+    struct run_state status = SAMPLE;
+    status.started = 1796229000;
+    status.camera_lost = true;
+    CHECK_EQ(state_save(STATE, &status), 0);
+    CHECK_EQ(state_load(STATE, &got, why, sizeof why), STATE_LOADED);
+    CHECK_EQ(got.started, 1796229000);
+    CHECK(got.camera_lost);
+    CHECK(!got.soil_lost);
+    /* ...a bad value in one is still corrupt... */
+    const char *badopt = "camera=MAYBE\nrunning=1\nlast_tick=5\nsession=s.txt\n"
+                         "light_date=0\nlight_today=0\nlight_summary_done=0\n";
+    write_file(STATE, badopt, strlen(badopt));
+    CHECK_EQ(state_load(STATE, &got, why, sizeof why), STATE_CORRUPT);
+
+    /* ...and they may be absent (files from before they existed). Unknown
+     * keys are ignored. */
     const char *extra = "running=1\nfuture_key=whatever\nlast_tick=5\nsession=s.txt\n"
                         "light_date=0\nlight_today=0\nlight_summary_done=0\n";
     write_file(STATE, extra, strlen(extra));
     CHECK_EQ(state_load(STATE, &got, why, sizeof why), STATE_LOADED);
     CHECK_EQ(got.last_tick, 5);
+    CHECK_EQ(got.started, 0);
+    CHECK(!got.camera_lost);
 }
 
 static void test_state_bad(void)

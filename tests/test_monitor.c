@@ -36,6 +36,9 @@ static time_t g_ntp;
 static int g_jump_tick;      /* after this tick, the clock jumps by g_jump */
 static time_t g_jump;
 static int g_syncs;
+static int g_hup_tick;       /* after this tick, write g_new_conf and send SIGHUP */
+static const char *g_new_conf;
+static int g_last_sleep;
 
 static char pick(const char *plan, int i)
 {
@@ -85,6 +88,15 @@ static void fake_sleep(int s)
         return;
     }
     g_now += s;
+    g_last_sleep = s;
+    if (g_hup_tick && g_ticks == g_hup_tick) {
+        FILE *f = fopen("plantsense.conf", "w");
+        if (f) {
+            fputs(g_new_conf, f);
+            fclose(f);
+        }
+        raise(SIGHUP);  /* what `systemctl --user reload plantsense` sends */
+    }
     if (g_jump_tick && g_ticks == g_jump_tick)
         g_now += g_jump;
     if (g_ticks >= g_stop_after)
@@ -358,6 +370,49 @@ static void test_clock_stepped(void)
     CHECK_EQ(count(newest_log(), "EVENT clock=STEPPED delta=-540\n"), 1);
 }
 
+/* Live reload: settings change mid-run without a restart or a new session. */
+static void test_reload(void)
+{
+    reset_dirs();
+    unlink("plantsense.conf");
+    g_now = NOON;
+    g_hup_tick = 2;
+    g_new_conf = "interval_seconds=300\noptimal_light=70\n";
+    CHECK_EQ(run(4, &OFF, "o", "o"), MONITOR_TERMINATE);
+    CHECK_EQ(g_last_sleep, 300);  /* the new interval took effect */
+    const char *log = newest_log();
+    CHECK_EQ(count(log, "2026-12-02T12:02:00 CONFIG reloaded interval=300 optimal=70.0000"
+                        " soil_backend=i2c day=off\n"), 1);
+    /* Readings are 60. Before: optimal 50 -> too bright. After: 70 -> too dim. */
+    CHECK_EQ(count(log, "NEEDS LESS LIGHT"), 2);
+    CHECK_EQ(count(log, "NEEDS MORE LIGHT"), 2);
+    CHECK_EQ(count(log, "\n"), 5);                 /* same session file throughout */
+
+    /* A broken file is logged and ignored; monitoring carries on. */
+    reset_dirs();
+    g_now = NOON;
+    g_new_conf = "interval_seconds=banana\n";
+    CHECK_EQ(run(3, &OFF, "o", "o"), MONITOR_TERMINATE);
+    CHECK_EQ(g_last_sleep, IVL);
+    CHECK_EQ(count(newest_log(), "CONFIG reload failed: line 1: bad value for"
+                                 " interval_seconds; keeping previous settings\n"), 1);
+    CHECK_EQ(g_ticks, 3);
+    g_hup_tick = 0;
+    unlink("plantsense.conf");
+}
+
+/* The status keys the menu shows are kept current every tick. */
+static void test_status_keys(void)
+{
+    reset_dirs();
+    g_now = NOON;
+    run(4, &OFF, "f", "o");
+    struct run_state st = load();
+    CHECK_EQ(st.started, NOON);
+    CHECK(st.camera_lost);
+    CHECK(!st.soil_lost);
+}
+
 static void test_stale_cleanup_and_lock(void)
 {
     reset_dirs();
@@ -390,7 +445,7 @@ int main(void)
     tzset();
     if (system("rm -rf " WORK " && mkdir -p " WORK) != 0 || chdir(WORK) != 0)
         return 1;
-    if (sig_install() != 0)
+    if (sig_install() != 0 || sig_install_reload() != 0)
         return 1;
     /* The loop echoes every line to stdout; keep the test output readable. */
     fflush(stdout);
@@ -406,6 +461,8 @@ int main(void)
     test_unclean_detection();
     test_light_restore();
     test_clock_stepped();
+    test_reload();
+    test_status_keys();
     test_stale_cleanup_and_lock();
 
     monitor_set_hooks(NULL);

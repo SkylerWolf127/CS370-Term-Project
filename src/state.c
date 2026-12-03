@@ -102,6 +102,15 @@ enum state_load_result state_load(const char *path, struct run_state *st,
             ok = parse_u64(val, 1, &v);
             tmp.light_summary_done = v == 1;
             seen |= K_SUM;
+        } else if (strcmp(key, "started") == 0) {
+            ok = parse_u64(val, INT64_MAX, &tmp.started);
+        } else if (strcmp(key, "camera") == 0 || strcmp(key, "soil") == 0) {
+            ok = strcmp(val, "OK") == 0 || strcmp(val, "LOST") == 0;
+            bool lost = strcmp(val, "LOST") == 0;
+            if (key[0] == 'c')
+                tmp.camera_lost = lost;
+            else
+                tmp.soil_lost = lost;
         }
         /* Unknown keys are ignored, so a newer version's file still loads. */
         if (!ok) {
@@ -127,8 +136,14 @@ int state_save(const char *path, const struct run_state *st)
 {
     char buf[512];
     int n = snprintf(buf, sizeof buf,
+                     /* Optional keys first: then any truncation of this file
+                      * loses a required key or the final newline, so a cut
+                      * file can never load as complete. */
+                     "started=%lld\ncamera=%s\nsoil=%s\n"
                      "running=%d\nlast_tick=%lld\nsession=%s\nlight_date=%ld\n"
                      "light_today=%lld\nlight_summary_done=%d\n",
+                     (long long)st->started, st->camera_lost ? "LOST" : "OK",
+                     st->soil_lost ? "LOST" : "OK",
                      st->running ? 1 : 0, (long long)st->last_tick, st->session,
                      (long)st->light_date, (long long)st->light_today_s,
                      st->light_summary_done ? 1 : 0);

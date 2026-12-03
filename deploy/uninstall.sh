@@ -1,17 +1,13 @@
 #!/bin/sh
-# Stop, disable and remove the plantsense service. Leaves logs/ and state/ alone.
-# Usage:  sudo deploy/uninstall.sh
+# Stop and remove the plantsense user unit. Leaves logs/, state/ and
+# lingering alone (turn lingering off with: sudo loginctl disable-linger $USER).
+# Run as your normal user:   deploy/uninstall.sh
 set -eu
 
-UNIT=/etc/systemd/system/plantsense.service
-
-if [ "$(id -u)" -ne 0 ]; then
-    echo "uninstall.sh: run with sudo" >&2
-    exit 1
-fi
-systemctl disable --now plantsense.service 2>/dev/null || true
-rm -f "$UNIT"
-rm -rf /etc/systemd/system/plantsense.service.d  # fault-injection drop-in, if any
-systemctl daemon-reload
-systemctl reset-failed plantsense.service 2>/dev/null || true
-echo "Removed plantsense.service."
+UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+systemctl --user disable --now plantsense.service 2>/dev/null || true
+rm -f "$UNIT_DIR/plantsense.service"
+rm -rf "$UNIT_DIR/plantsense.service.d"  # fault-injection drop-in, if any
+systemctl --user daemon-reload
+systemctl --user reset-failed plantsense.service 2>/dev/null || true
+echo "Removed the plantsense user unit. ./build/plantsense now monitors in its own window."

@@ -7,12 +7,19 @@
  * tick (durable_replace). Paths are relative to the working directory,
  * like plantsense.conf and logs/.
  *
+ *   started=1796229600                 (optional) when this monitor session began
+ *   camera=OK                          (optional) camera health: OK or LOST
+ *   soil=LOST                          (optional) soil health: OK or LOST
  *   running=1                          1 while monitoring; 0 after a clean stop
  *   last_tick=1796236860               epoch seconds of the last tick
  *   session=session_20261202_160000.txt  file name in logs/
  *   light_date=20261202                local date light_today belongs to (0: none)
  *   light_today=9000                   seconds of bright light that day
  *   light_summary_done=0               DAY SUMMARY already written that day
+ *
+ * The optional keys only feed the menu's status line; a file without
+ * them still loads (started=0, both OK). They are written first so that
+ * truncating the file anywhere always drops a required key.
  */
 
 #include <stdbool.h>
@@ -31,6 +38,9 @@ struct run_state {
     int32_t light_date;
     int64_t light_today_s;
     bool light_summary_done;
+    int64_t started;
+    bool camera_lost;
+    bool soil_lost;
 };
 
 enum state_load_result {
