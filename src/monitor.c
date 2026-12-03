@@ -100,6 +100,11 @@ void monitor_init(struct monitor_state *m)
     g_state_warned = false;
 }
 
+bool monitor_holds_lock(void)
+{
+    return g_lock_fd >= 0;
+}
+
 int monitor_close(struct monitor_state *m)
 {
     state_unlock(&g_lock_fd);

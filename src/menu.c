@@ -12,6 +12,7 @@
 #include "log.h"
 #include "sig.h"
 #include "soil_i2c.h"
+#include "state.h"
 
 enum read_result { READ_OK, READ_TOO_LONG, READ_EOF };
 
@@ -79,14 +80,24 @@ static void show_menu(const struct config *cfg, const struct soil_config *soil,
            daylight_format_tenths(day->light_tenths, hrs, sizeof hrs));
 }
 
+/* The systemd service (plantsense --monitor) holds the lock while it runs. */
+static bool service_running(void)
+{
+    return !monitor_holds_lock() && state_lock_held(LOCK_PATH) == 1;
+}
+
 static void save(const struct config *cfg, const struct soil_config *soil,
                  const struct daylight_config *day)
 {
-    if (config_save_settings(CONFIG_PATH, cfg, soil, day) != CONFIG_OK)
+    if (config_save_settings(CONFIG_PATH, cfg, soil, day) != CONFIG_OK) {
         fprintf(stderr, "ERROR: could not save %s; setting kept for this run only.\n",
                 CONFIG_PATH);
-    else
-        printf("Saved.\n");
+        return;
+    }
+    printf("Saved.\n");
+    if (service_running())
+        printf("The background service read its settings at start. Apply this with:\n"
+               "  sudo systemctl restart plantsense\n");
 }
 
 /* Returns false on EOF/signal so the caller can shut down. */
@@ -352,6 +363,10 @@ static void show_latest_log(void)
 int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_config *day,
              struct monitor_state *mon)
 {
+    if (service_running())
+        printf("NOTE: the plantsense service is already monitoring in the background.\n"
+               "This menu can change settings and show its log (4); it can't start a\n"
+               "second monitor (5) while the service runs.\n");
     for (;;) {
         show_menu(cfg, soil, day);
         char buf[64];
@@ -388,7 +403,12 @@ int menu_run(struct config *cfg, struct soil_config *soil, struct daylight_confi
             case MONITOR_TERMINATE: return PS_EXIT_OK;
             case MONITOR_E_CAMERA:  return PS_EXIT_CAMERA;  /* not returned anymore */
             case MONITOR_E_IO:      return PS_EXIT_IO;
-            case MONITOR_E_LOCKED:  return PS_EXIT_LOCKED;
+            case MONITOR_E_LOCKED:
+                /* Stay in the menu: settings and logs still work. (--monitor
+                 * exits PS_EXIT_LOCKED instead.) */
+                printf("The background service is doing the monitoring. Use 4 to see its log,\n"
+                       "or run 'sudo systemctl stop plantsense' to monitor from here instead.\n");
+                break;
             }
             break;
         case 6:

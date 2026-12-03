@@ -55,6 +55,13 @@ int state_lock(const char *path, int *fd_out);
 void state_unlock(int *fd);
 
 /*
+ * Is someone else (e.g. the systemd service) holding the lock at `path`?
+ * 1 yes, 0 no or no lock file. Takes and drops a shared lock to find out,
+ * so never call it while this process holds the lock itself.
+ */
+int state_lock_held(const char *path);
+
+/*
  * Does `path` end in '\n'? 1 yes, 0 no (a partial last line), -1 missing,
  * empty or unreadable. Read-only: never modifies the file.
  */

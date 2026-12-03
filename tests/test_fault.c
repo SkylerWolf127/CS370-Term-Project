@@ -275,11 +275,14 @@ static void test_lock(void)
      * so flock conflicts exactly as it would for a second process. */
     CHECK_EQ(state_lock(WORK "/plantsense.lock", &b), 1);
     CHECK_EQ(b, -1);
+    CHECK_EQ(state_lock_held(WORK "/plantsense.lock"), 1);
     CHECK(fcntl(a, F_GETFD) & FD_CLOEXEC);  /* children never inherit it */
     state_unlock(&a);
     CHECK_EQ(a, -1);
-    CHECK_EQ(state_lock(WORK "/plantsense.lock", &b), 0);
+    CHECK_EQ(state_lock_held(WORK "/plantsense.lock"), 0);
+    CHECK_EQ(state_lock(WORK "/plantsense.lock", &b), 0);  /* the probe left no lock behind */
     state_unlock(&b);
+    CHECK_EQ(state_lock_held(WORK "/no/such/lock"), 0);
     CHECK_EQ(state_lock(WORK "/no/such/dir/lock", &b), -1);
 }
 

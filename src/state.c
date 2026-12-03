@@ -161,6 +161,16 @@ void state_unlock(int *fd)
     *fd = -1;
 }
 
+int state_lock_held(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return 0;
+    int held = flock(fd, LOCK_SH | LOCK_NB) != 0 && errno == EWOULDBLOCK;
+    close(fd);  /* drops our shared lock, if we got it */
+    return held;
+}
+
 int state_ends_with_newline(const char *path)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);

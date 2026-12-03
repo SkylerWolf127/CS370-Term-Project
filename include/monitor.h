@@ -60,6 +60,8 @@ void monitor_init(struct monitor_state *m);
 enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg,
                                 const struct soil_config *soil_cfg,
                                 const struct daylight_config *day);
+/* True once this process holds state/plantsense.lock. */
+bool monitor_holds_lock(void);
 /* Closes the session log and releases the lock. */
 int monitor_close(struct monitor_state *m);
 
