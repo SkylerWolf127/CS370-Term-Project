@@ -159,7 +159,7 @@ right way). If `36` doesn't show, recheck the four soil-sensor wires.
 ### 5. Get and build plantsense
 ```sh
 cd ~
-git clone <this repository's URL> CS370-Term-Project
+git clone https://github.com/SkylerWolf127/CS370-Term-Project/tree/main CS370-Term-Project
 cd CS370-Term-Project
 make            # builds build/plantsense
 make test       # hardware-free unit tests; every line should say "0 failures"
