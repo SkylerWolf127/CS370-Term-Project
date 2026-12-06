@@ -11,6 +11,7 @@
 
 #include "camera.h"
 #include "dry_model.h"
+#include "explain.h"
 #include "sig.h"
 #include "soil.h"
 #include "soil_i2c.h"
@@ -41,6 +42,9 @@ static struct fusion_state g_fusion;
  * Phase A loop, with no dry_ keys, eta= fields or watering EVENTs. */
 static struct dry_state g_dry;
 static bool g_dry_attached;
+/* "Faster than this light explains": opt-in on top of the drying model. */
+static struct explain_state g_explain;
+static bool g_explain_attached;
 
 static bool g_started;      /* lock taken and recovery done this process */
 static int g_lock_fd = -1;
@@ -87,6 +91,11 @@ void monitor_attach_dry_model(bool attach)
     g_dry_attached = attach;
 }
 
+void monitor_attach_explain(bool attach)
+{
+    g_explain_attached = attach;
+}
+
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil)
 {
     if (camera)
@@ -115,6 +124,7 @@ void monitor_init(struct monitor_state *m)
     m->soil_id_checked = false;
     daylight_state_init(&g_day);
     dry_state_init(&g_dry);
+    explain_state_init(&g_explain);
     health_init(&g_cam);
     health_init(&g_soil);
     g_started = false;
@@ -489,7 +499,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             log_append_daylight(line, sizeof line, dt.now, g_day.today_s, day->light_tenths);
 
         /* Fusion: decisions from both sensors, appended at the very end. */
-        char events[2][LOG_LINE_MAX];  /* plant EVENT, watering EVENT */
+        char events[3][LOG_LINE_MAX];  /* plant, watering, drying=FAST */
         int n_events = 0;
         if (fusion_v.enabled) {
             struct daylight_clock lc = local_clock(now);
@@ -517,7 +527,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
          * suffix after the finished Phase A line. */
         if (fusion_v.enabled && g_dry_attached) {
             struct daylight_clock lc = local_clock(now);
-            char text[96];
+            char text[128];
             struct dry_input din = {
                 .now = (int64_t)now, .local = lc, .day = day, .interval_s = cfg->interval_s,
                 .light_ok = rc == CAM_OK,
@@ -525,12 +535,20 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
                 .soil_ok = soil_ok && have_moisture, .moisture = moisture,
             };
             struct dry_result dres;
+            struct dry_state before = g_dry;
             dry_update(&g_dry, &din, &dres);
             if (dres.watering) {
                 char rise[FIXED4_STR_LEN];
                 snprintf(text, sizeof text, "EVENT watering detected rise=%s",
                          fixed4_format(dres.rise, rise, sizeof rise));
                 log_format_note(events[n_events++], LOG_LINE_MAX, now, text);
+            }
+            struct explain_result xr;
+            if (g_explain_attached) {
+                explain_step(&g_explain, &before, &din, &xr);
+                if (xr.outcome == EXPLAIN_FAST)
+                    log_format_note(events[n_events++], LOG_LINE_MAX, now,
+                                    explain_event_text(&xr, text, sizeof text));
             }
             struct dry_eta_input ein = {
                 .day = day, .minutes = lc.minutes, .soil_ok = din.soil_ok,

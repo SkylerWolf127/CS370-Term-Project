@@ -105,6 +105,25 @@ int dry_bucket_add(struct dry_bucket *b, int64_t drop, int64_t dt);
  * MIN_OBS_S (or on overflow): *rate is then left alone. */
 bool dry_rate(const struct dry_bucket *b, fixed4_t *rate);
 
+/* What one tick's interval (previous reading -> this one) is, under the
+ * model's rules. dry_update applies it; the Phase C window uses the same. */
+enum dry_interval_kind {
+    DRY_IV_NONE,      /* no previous reading, soil failed, or gap out of range */
+    DRY_IV_WATERING,  /* rise >= WATER_EVENT_RISE */
+    DRY_IV_SETTLE,    /* inside the drainage period */
+    DRY_IV_SKIP,      /* light unknown or different at the two ends */
+    DRY_IV_LEARN,     /* goes into bucket `cls` */
+};
+struct dry_interval {
+    enum dry_interval_kind kind;
+    enum dry_class cls;
+    int64_t drop;      /* prev - now, 0.0001 points */
+    int64_t dt;
+    fixed4_t rise;
+};
+void dry_interval(const struct dry_state *st, const struct dry_input *in,
+                  struct dry_interval *out);
+
 /* Advance one tick. */
 void dry_update(struct dry_state *st, const struct dry_input *in, struct dry_result *out);
 

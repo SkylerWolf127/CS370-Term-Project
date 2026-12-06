@@ -70,13 +70,17 @@ static bool daytime(const struct daylight_config *day, int minutes)
     return day && day->enabled && is_daytime(minutes, day->sunrise_min, day->sunset_min);
 }
 
-/* The interval prev -> now, if it may be learned from. */
-static void learn(struct dry_state *st, const struct dry_input *in, struct dry_result *out)
+void dry_interval(const struct dry_state *st, const struct dry_input *in,
+                  struct dry_interval *out)
 {
+    *out = (struct dry_interval){ .kind = DRY_IV_NONE, .cls = DRY_OTHER };
+    if (!in->soil_ok || !st->have_prev)
+        return;
     int64_t dt = in->now - st->prev_t;
     /* Outage, restart, or a clock step: the gap says nothing reliable. */
     if (dt <= 0 || dt > (int64_t)MAX_GAP_FACTOR * in->interval_s)
         return;
+    out->dt = dt;
 
     /*
      * Watering: a big rise in one interval. Checked before the light ends,
@@ -85,22 +89,41 @@ static void learn(struct dry_state *st, const struct dry_input *in, struct dry_r
      */
     fixed4_t rise = in->moisture - st->prev_moisture;
     if (rise >= WATER_EVENT_RISE) {
-        st->settle_until = in->now + SETTLE_S;
-        out->watering = true;
+        out->kind = DRY_IV_WATERING;
         out->rise = rise;
-        return;  /* and the buckets are NOT reset: the pot dries as before */
+        return;
     }
-    if (in->now < st->settle_until)
-        return;  /* water still draining through: not evaporation */
+    if (in->now < st->settle_until) {
+        out->kind = DRY_IV_SETTLE;  /* water still draining through: not evaporation */
+        return;
+    }
 
     /* Only intervals lit the same way at both ends; a failed camera at
      * either end is unknown light, so skipped too. */
     enum dry_end a = st->prev_light, b = end_of(in);
-    if (a == DRY_END_UNKNOWN || a != b)
+    if (a == DRY_END_UNKNOWN || a != b) {
+        out->kind = DRY_IV_SKIP;
         return;
+    }
+    out->kind = DRY_IV_LEARN;
+    out->cls = a == DRY_END_BRIGHT ? DRY_BRIGHT : DRY_OTHER;
     /* Keep slightly negative drops (noise): they cancel the positive noise. */
-    dry_bucket_add(&st->bucket[a == DRY_END_BRIGHT ? DRY_BRIGHT : DRY_OTHER],
-                   st->prev_moisture - in->moisture, dt);
+    out->drop = st->prev_moisture - in->moisture;
+}
+
+/* The interval prev -> now, if it may be learned from. */
+static void learn(struct dry_state *st, const struct dry_input *in, struct dry_result *out)
+{
+    struct dry_interval iv;
+    dry_interval(st, in, &iv);
+    if (iv.kind == DRY_IV_WATERING) {
+        st->settle_until = in->now + SETTLE_S;
+        out->watering = true;
+        out->rise = iv.rise;
+        /* and the buckets are NOT reset: the pot dries as before */
+    } else if (iv.kind == DRY_IV_LEARN) {
+        dry_bucket_add(&st->bucket[iv.cls], iv.drop, iv.dt);
+    }
 }
 
 void dry_update(struct dry_state *st, const struct dry_input *in, struct dry_result *out)

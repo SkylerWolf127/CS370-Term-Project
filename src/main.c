@@ -95,6 +95,7 @@ int main(int argc, char **argv)
     monitor_init(&mon);
     monitor_set_fusion(&fusion);
     monitor_attach_dry_model(true);
+    monitor_attach_explain(true);
     int code = headless ? run_headless(&cfg, &soil, &day, &mon)
                         : menu_run(&cfg, &soil, &day, &mon);
     if (monitor_close(&mon) != 0) {

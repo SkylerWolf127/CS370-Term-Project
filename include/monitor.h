@@ -60,6 +60,9 @@ void monitor_set_fusion(const struct fusion_config *f);
  * so callers of the plain loop see exactly the fusion-only lines.
  */
 void monitor_attach_dry_model(bool attach);
+/* Attach the hourly "EVENT drying=FAST" check (explain.h). Needs the drying
+ * model attached too. Off until called; only main.c attaches it. */
+void monitor_attach_explain(bool attach);
 
 /* Current camera / soil health (either pointer may be NULL). */
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil);
