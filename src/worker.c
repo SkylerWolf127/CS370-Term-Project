@@ -12,6 +12,7 @@
 
 #include "camera.h"
 #include "exit_codes.h"
+#include "heartbeat.h"
 #include "hwlock.h"
 #include "metrics.h"
 #include "sig.h"
@@ -57,6 +58,24 @@ static int sleep_until(int64_t deadline)
         struct timespec ts = { (time_t)(until / NS_PER_S), (long)(until % NS_PER_S) };
         clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL);  /* EINTR: re-check */
     }
+}
+
+static int g_hb_s;  /* 0: no worker heartbeats */
+
+void worker_set_heartbeat(int hb_s)
+{
+    g_hb_s = hb_s > 0 ? hb_s : 0;
+}
+
+/* One heartbeat datagram. Dropped (hub restarting) is fine: the next one comes. */
+static void send_heartbeat(int sock, const struct sockaddr_un *addr, socklen_t alen,
+                           enum ipc_sensor sensor, uint32_t incarnation)
+{
+    int64_t rss, hwm;
+    hb_read_self(&rss, &hwm);  /* -1 on failure: the hub prints rss_kb=NA */
+    struct ipc_whb h;
+    ipc_whb_init(&h, sensor, incarnation, (int32_t)getpid(), rss, mono_ns());
+    ipc_send_whb(sock, addr, alen, &h);
 }
 
 static const char *sensor_name(enum ipc_sensor s)
@@ -169,8 +188,14 @@ int worker_run(enum ipc_sensor sensor, uint32_t incarnation, const struct config
     bool send_warned = false;
     int64_t period = (int64_t)cfg.interval_s * NS_PER_S;
     int64_t next = next_deadline(mono_ns(), 0, period);
+    int64_t hb_period = (int64_t)WORKER_HB_S(g_hb_s) * NS_PER_S;
+    int64_t hb_next = INT64_MAX;
+    if (g_hb_s > 0) {
+        send_heartbeat(sock, &addr, alen, sensor, incarnation);
+        hb_next = mono_ns() + hb_period;
+    }
     while (!sig_pending()) {
-        if (sleep_until(next) != 0) {
+        if (sleep_until(hb_next < next ? hb_next : next) != 0) {
             if (sig_take_reload()) {
                 reload(name, &cfg, &soil, &id_checked);
                 int64_t p = (int64_t)cfg.interval_s * NS_PER_S;
@@ -181,6 +206,13 @@ int worker_run(enum ipc_sensor sensor, uint32_t incarnation, const struct config
             }
             continue;  /* the loop condition handles a stop */
         }
+        int64_t now = mono_ns();
+        if (now >= hb_next) {
+            send_heartbeat(sock, &addr, alen, sensor, incarnation);
+            hb_next = next_heartbeat_deadline(hb_next, now, hb_period);
+        }
+        if (now < next)
+            continue;  /* woke for the heartbeat only */
         struct ipc_msg m;
         ipc_msg_init(&m, sensor, incarnation, ++seq);
         m.t_sched = next;

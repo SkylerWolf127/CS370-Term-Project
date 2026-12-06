@@ -81,6 +81,7 @@ struct sup_config {
     const char *log_path;
     const char *status_path;
     int64_t run_for_ms;  /* tests: stop as if by SIGTERM after this long; 0 = never */
+    int heartbeat_s;     /* >= 1: HEARTBEAT lines in log_path (heartbeat.h); 0 = off */
 };
 
 /* Production: hub, camera, soil, each /proc/self/exe with its role flags. */
@@ -115,5 +116,8 @@ int sup_run(const struct sup_config *c, struct sup_report *report);
  * logs/metrics_<now>.csv and forward --metrics=<that path> as well.
  */
 int sup_main(const char *const *extra, bool metrics);
+/* sup_main with the soak heartbeat on every `heartbeat_s` seconds (the
+ * production entry point; `extra` should forward the same interval). */
+int sup_main_hb(const char *const *extra, bool metrics, int heartbeat_s);
 
 #endif

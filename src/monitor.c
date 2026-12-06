@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "camera.h"
 #include "dry_model.h"
@@ -17,6 +18,7 @@
 #include "soil.h"
 #include "soil_i2c.h"
 #include "state.h"
+#include "worker.h"
 
 #define NAP_MS 200  /* bounds how long a signal can go unnoticed while idle */
 
@@ -59,6 +61,19 @@ static int g_lock_fd = -1;
 static int64_t g_prev_tick; /* 0: no tick yet this monitor_run */
 static bool g_state_warned; /* state write failure already reported */
 static time_t g_session_start; /* when this process's session log was opened */
+
+/* Running counts: always kept, persisted and logged only with the heartbeat on. */
+static struct hb_counters g_cnt;
+static struct {
+    int interval_s;               /* 0: off */
+    int64_t (*mono)(void);
+    monitor_hb_workers_fn workers;
+    uint64_t starts;              /* process starts, from state/state.txt, this one included */
+    uint64_t seq;
+    int64_t t0;                   /* mono at start-up: uptime */
+    int64_t next;                 /* mono deadline of the next periodic heartbeat */
+    bool started;                 /* reason=start written */
+} g_hb = { .mono = mono_ns };
 
 /* Sleep up to `seconds`, waking early for a signal. */
 static void wait_interval(int seconds)
@@ -148,6 +163,35 @@ void monitor_init(struct monitor_state *m)
     g_started = false;
     g_prev_tick = 0;
     g_state_warned = false;
+    memset(&g_cnt, 0, sizeof g_cnt);
+    g_hb.starts = 0;
+    g_hb.seq = 0;
+    g_hb.started = false;
+}
+
+void monitor_set_heartbeat(int interval_s)
+{
+    g_hb.interval_s = interval_s > 0 ? interval_s : 0;
+}
+
+int monitor_heartbeat_interval(void)
+{
+    return g_hb.interval_s;
+}
+
+void monitor_set_mono(int64_t (*fn)(void))
+{
+    g_hb.mono = fn ? fn : mono_ns;
+}
+
+void monitor_set_heartbeat_workers(monitor_hb_workers_fn fn)
+{
+    g_hb.workers = fn;
+}
+
+const struct hb_counters *monitor_counters(void)
+{
+    return &g_cnt;
 }
 
 bool monitor_holds_lock(void)
@@ -165,14 +209,24 @@ int monitor_close(struct monitor_state *m)
     return log_close(&m->log);
 }
 
+/* "<timestamp> EVENT ...": the token after the timestamp. */
+static bool is_event(const char *line)
+{
+    const char *sp = strchr(line, ' ');
+    return sp && strncmp(sp + 1, "EVENT ", 6) == 0;
+}
+
 static int emit(struct monitor_state *m, const char *line)
 {
     puts(line);
     int rc = log_write_line(&m->log, line);
     if (rc < 0) {
+        g_cnt.log_write_err++;
         fprintf(stderr, "ERROR: writing %s: %s\n", m->log.path, strerror(errno));
         return -1;
     }
+    if (is_event(line))
+        g_cnt.events++;
     if (rc > 0) {
         /* Not fatal: the line reached the kernel, it just may not survive a
          * power cut. Say so on the terminal and in the log itself. */
@@ -181,10 +235,78 @@ static int emit(struct monitor_state *m, const char *line)
         char text[160], note[LOG_LINE_MAX];
         snprintf(text, sizeof text, "ERROR fsync failed: %s", strerror(e));
         log_format_note(note, sizeof note, g_hooks.now(), text);
-        if (log_write_line(&m->log, note) < 0)
+        if (log_write_line(&m->log, note) < 0) {
+            g_cnt.log_write_err++;
             return -1;
+        }
+        g_cnt.fsync_err++;  /* one per "ERROR fsync failed" line */
     }
     return 0;
+}
+
+/* emit, then *counter += 1 if the line was written. */
+static int emit_count(struct monitor_state *m, const char *line, uint64_t *counter)
+{
+    if (emit(m, line) != 0)
+        return -1;
+    (*counter)++;
+    return 0;
+}
+
+/* One HEARTBEAT line. A write or fsync failure is reported and counted by
+ * emit and never stops the program. */
+static void heartbeat_emit(struct monitor_state *m, const char *reason)
+{
+    int64_t now = g_hb.mono();
+    int64_t rss, hwm;
+    if (hb_read_self(&rss, &hwm) != 0)
+        g_cnt.rss_read_err++;
+    struct hb_worker w[4];
+    int nw = g_hb.workers ? g_hb.workers(w, 4, now, g_hb.interval_s) : 0;
+    struct hb_session h = {
+        .when = g_hooks.now(), .seq = g_hb.seq++, .reason = reason, .pid = (int32_t)getpid(),
+        .uptime_s = (now - g_hb.t0) / NS_PER_S, .starts = g_hb.starts,
+        .rss_kb = rss, .hwm_kb = hwm, .workers = nw > 0 ? w : NULL, .n_workers = nw, .c = &g_cnt,
+    };
+    char line[HB_LINE_MAX];
+    if (hb_format_session(line, sizeof line, &h) < 0) {
+        fprintf(stderr, "ERROR: heartbeat line too long\n");
+        return;
+    }
+    emit(m, line);
+}
+
+int64_t monitor_heartbeat_next(void)
+{
+    return g_hb.interval_s > 0 && g_hb.started ? g_hb.next : INT64_MAX;
+}
+
+void monitor_heartbeat_poll(struct monitor_state *m)
+{
+    if (g_hb.interval_s <= 0 || !g_hb.started || !m->log_open)
+        return;
+    int64_t now = g_hb.mono();
+    if (now < g_hb.next)
+        return;
+    heartbeat_emit(m, "periodic");
+    g_hb.next = next_heartbeat_deadline(g_hb.next, now, (int64_t)g_hb.interval_s * NS_PER_S);
+}
+
+/* In-process, heartbeat on: sleep `seconds` in pieces that end at each
+ * heartbeat deadline, so the heartbeat never waits for the next tick. */
+static void heartbeat_sleep(struct monitor_state *m, int seconds)
+{
+    int64_t end = g_hb.mono() + (int64_t)seconds * NS_PER_S;
+    for (;;) {
+        monitor_heartbeat_poll(m);
+        if (sig_pending() || sig_reload_pending())
+            return;
+        int64_t now = g_hb.mono();
+        if (now >= end)
+            return;
+        int64_t wake = end < g_hb.next ? end : g_hb.next;
+        g_hooks.sleep_s((int)((wake - now + NS_PER_S - 1) / NS_PER_S));
+    }
 }
 
 static void save_state(const struct monitor_state *m, bool running, time_t tick)
@@ -204,7 +326,9 @@ static void save_state(const struct monitor_state *m, bool running, time_t tick)
     size_t n = strlen(base);  /* "session_YYYYMMDD_HHMMSS.txt": always fits */
     if (n < sizeof st.session)
         memcpy(st.session, base, n + 1);
-    if (state_save_full(STATE_PATH, &st, g_dry_attached ? &g_dry : NULL) != 0) {
+    const struct dry_state *dry = g_dry_attached ? &g_dry : NULL;
+    if ((g_hb.interval_s > 0 ? state_save_counters(STATE_PATH, &st, dry, &g_cnt, g_hb.starts)
+                             : state_save_full(STATE_PATH, &st, dry)) != 0) {
         if (!g_state_warned)
             fprintf(stderr, "WARNING: cannot write %s: %s (will keep trying)\n",
                     STATE_PATH, strerror(errno));
@@ -229,6 +353,7 @@ static enum monitor_result stop_result(void)
 static int startup(struct monitor_state *m, const struct daylight_config *day,
                    enum monitor_result *res)
 {
+    g_hb.t0 = g_hb.mono();
     if (mkdir(STATE_DIR, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "ERROR: cannot create %s/: %s\n", STATE_DIR, strerror(errno));
         *res = MONITOR_E_IO;
@@ -253,6 +378,10 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
     enum state_load_result ls = state_load(STATE_PATH, &prev, why, sizeof why);
     if (ls == STATE_CORRUPT)
         fprintf(stderr, "WARNING: %s; previous run state unknown.\n", why);
+    if (g_hb.interval_s > 0) {  /* totals run across restarts; bad keys mean zeros */
+        state_load_counters(STATE_PATH, &g_cnt, &g_hb.starts);
+        g_hb.starts++;
+    }
 
     bool clock_ok = true;
     int64_t behind = 0;
@@ -320,7 +449,7 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
         log_format_recovery(line, sizeof line, now, prev.last_tick, prev.session,
                             (int64_t)now - prev.last_tick, light,
                             state_ends_with_newline(old) == 0);
-        if (emit(m, line) != 0)
+        if (emit_count(m, line, &g_cnt.recovery) != 0)
             goto io;
     }
     if (ls == STATE_CORRUPT) {
@@ -332,7 +461,7 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
     }
     if (!clock_ok) {
         log_format_event_clock(line, sizeof line, now, "BEHIND", behind);
-        if (emit(m, line) != 0)
+        if (emit_count(m, line, &g_cnt.clock_events) != 0)
             goto io;
     }
     if (stale > 0) {
@@ -359,23 +488,35 @@ int monitor_note(struct monitor_state *m, const char *text)
     return emit(m, line);
 }
 
+int monitor_note_count(struct monitor_state *m, const char *text, enum hb_counter_id id,
+                       uint64_t n)
+{
+    if (monitor_note(m, text) != 0)
+        return -1;
+    *hb_counter(&g_cnt, id) += n;
+    return 0;
+}
+
 /* Feed one tick into a sensor's health; emit its event line, if any. */
 static int track(struct monitor_state *m, struct sensor_health *h, const char *name,
                  bool ok, time_t now, const char *reason)
 {
     int64_t down = 0;
     char line[LOG_LINE_MAX];
+    uint64_t *counter = NULL;
     switch (health_update(h, ok, now, reason, &down)) {
     case HEALTH_NONE:
         return 0;
     case HEALTH_LOST:
         log_format_event_lost(line, sizeof line, now, name, h->fails, h->reason);
+        counter = &g_cnt.lost;
         break;
     case HEALTH_RECOVERED:
         log_format_event_recovered(line, sizeof line, now, name, down);
+        counter = &g_cnt.recovered;
         break;
     }
-    return emit(m, line);
+    return emit_count(m, line, counter);
 }
 
 /*
@@ -390,8 +531,10 @@ static int reload(struct monitor_state *m, struct config *cfg, struct soil_confi
     struct daylight_config d;
     struct fusion_config f;
     char why[160] = "", text[240], line[LOG_LINE_MAX];
+    uint64_t *counter = &g_cnt.config_reloaded;
     if (config_load_full(CONFIG_PATH, &c, &s, &d, &f, why, sizeof why) != CONFIG_OK) {
         snprintf(text, sizeof text, "CONFIG reload failed: %s; keeping previous settings", why);
+        counter = &g_cnt.config_rejected;
     } else {
         *cfg = c;
         *soil = s;
@@ -406,7 +549,7 @@ static int reload(struct monitor_state *m, struct config *cfg, struct soil_confi
                  s.backend == SOIL_BACKEND_GPIO ? "gpio" : "i2c", win);
     }
     log_format_note(line, sizeof line, g_hooks.now(), text);
-    return emit(m, line);
+    return emit_count(m, line, counter);
 }
 
 enum monitor_result monitor_run(struct monitor_state *m, const struct config *cfg_in,
@@ -426,6 +569,11 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         enum monitor_result res;
         if (startup(m, day, &res) != 0)
             return res;
+        if (g_hb.interval_s > 0) {  /* after any RECOVERY line */
+            g_hb.next = g_hb.mono() + (int64_t)g_hb.interval_s * NS_PER_S;
+            heartbeat_emit(m, "start");
+            g_hb.started = true;
+        }
     }
 
     char opt[FIXED4_STR_LEN];
@@ -464,7 +612,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         if (g_prev_tick != 0 && clock_stepped(g_prev_tick, now, cfg->interval_s)) {
             log_format_event_clock(line, sizeof line, now, "STEPPED",
                                    (int64_t)now - g_prev_tick);
-            if (emit(m, line) != 0)
+            if (emit_count(m, line, &g_cnt.clock_events) != 0)
                 return MONITOR_E_IO;
         }
         g_prev_tick = now;
@@ -534,6 +682,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
 
         /* Fusion: decisions from both sensors, appended at the very end. */
         char events[3][LOG_LINE_MAX];  /* plant, watering, drying=FAST */
+        uint64_t *event_cnt[3];
         int n_events = 0;
         if (fusion_v.enabled) {
             struct daylight_clock lc = local_clock(now);
@@ -552,6 +701,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             if (changed) {
                 snprintf(text, sizeof text, "EVENT plant=%s was=%s", plant_status_str(ps),
                          plant_status_str(was));
+                event_cnt[n_events] = &g_cnt.plant_changes;
                 log_format_note(events[n_events++], LOG_LINE_MAX, now, text);
             }
         } else {
@@ -575,14 +725,17 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
                 char rise[FIXED4_STR_LEN];
                 snprintf(text, sizeof text, "EVENT watering detected rise=%s",
                          fixed4_format(dres.rise, rise, sizeof rise));
+                event_cnt[n_events] = &g_cnt.watering;
                 log_format_note(events[n_events++], LOG_LINE_MAX, now, text);
             }
             struct explain_result xr;
             if (g_explain_attached) {
                 explain_step(&g_explain, &before, &din, &xr);
-                if (xr.outcome == EXPLAIN_FAST)
+                if (xr.outcome == EXPLAIN_FAST) {
+                    event_cnt[n_events] = &g_cnt.drying_fast;
                     log_format_note(events[n_events++], LOG_LINE_MAX, now,
                                     explain_event_text(&xr, text, sizeof text));
+                }
             }
             struct dry_eta_input ein = {
                 .day = day, .minutes = lc.minutes, .soil_ok = din.soil_ok,
@@ -602,13 +755,15 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             char sum[LOG_LINE_MAX];
             log_format_day_summary(sum, sizeof sum, now, dt.summary_s, day->light_tenths,
                                    dt.summary_met);
-            if (emit(m, sum) != 0)
+            if (emit_count(m, sum, &g_cnt.day_summaries) != 0)
                 return MONITOR_E_IO;
         }
-        if (emit(m, line) != 0)
+        if (emit_count(m, line, &g_cnt.ticks) != 0)
             return MONITOR_E_IO;
+        g_cnt.light_err += rc != CAM_OK;  /* this tick line says ERROR capture failed */
+        g_cnt.soil_err += !soil_ok;       /* ...and soil=ERROR(...) */
         for (int i = 0; i < n_events; i++)
-            if (emit(m, events[i]) != 0)
+            if (emit_count(m, events[i], event_cnt[i]) != 0)
                 return MONITOR_E_IO;
 
         /* Our own Ctrl-C/SIGTERM is not a sensor fault. */
@@ -622,9 +777,14 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
 
         if (rc == CAM_E_ABORTED)
             break;
-        g_hooks.sleep_s(cfg->interval_s);
+        if (g_hb.interval_s > 0 && !g_hub_mode)
+            heartbeat_sleep(m, cfg->interval_s);
+        else
+            g_hooks.sleep_s(cfg->interval_s);
     }
 
+    if (g_hb.started)
+        heartbeat_emit(m, "stop");  /* before running=0 */
     save_state(m, false, g_hooks.now());  /* clean stop: running=0 */
     return stop_result();
 }

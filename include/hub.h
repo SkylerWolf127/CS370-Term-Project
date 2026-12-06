@@ -85,6 +85,21 @@ void hub_timing_set(struct hub_timing *t, int interval_s);
 bool hub_tick_due(const struct hub_cache *c, const struct hub_timing *t, int64_t now,
                   int64_t *wake_at);
 
+/* ---- worker heartbeats (heartbeat.h): pure ------------------------------ */
+
+struct hub_whb_slot {
+    bool seen;
+    struct ipc_whb hb;    /* the newest from that worker */
+    int64_t t_recv;       /* mono ns when it arrived */
+};
+
+/*
+ * A slot as the camera(...) / soil(...) part of the hub's heartbeat: NA when
+ * never seen or older than stale_ns (3 x WORKER_HB_S), never a guess.
+ */
+void hub_whb_report(const struct hub_whb_slot *s, const char *name, int64_t now,
+                    int64_t stale_ns, struct hb_worker *out);
+
 /* ---- the hub's driver hooks around monitor_run ------------------------- */
 
 /* Where datagrams and monotonic time come from: a socket in production,
@@ -106,6 +121,16 @@ void hub_attach(struct monitor_state *mon, const struct hub_io *io, clock_now_fn
                 int interval_s);
 void hub_detach(void);
 const struct hub_cache *hub_cache(void);
+
+/*
+ * Heartbeat on: a recv that also delivers worker heartbeats, ipc_recv_any
+ * shaped (3 = a worker heartbeat in *hb). Call after hub_attach; hub_detach
+ * clears it. Without it the hub uses io->recv, exactly as before.
+ */
+typedef int (*hub_recv_any_fn)(struct ipc_msg *out, struct ipc_whb *hb,
+                               enum ipc_check *why_bad);
+void hub_set_recv_any(hub_recv_any_fn fn);
+const struct hub_whb_slot *hub_whb(enum ipc_sensor sensor);
 
 /*
  * The --hub process: checks that a supervisor holds state/plantsense.lock,

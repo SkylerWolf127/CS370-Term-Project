@@ -136,4 +136,37 @@ enum ipc_send_result ipc_send(int fd, const struct sockaddr_un *addr, socklen_t 
  */
 int ipc_recv(int fd, struct ipc_msg *out, enum ipc_check *why_bad);
 
+/*
+ * Worker heartbeat: a SEPARATE small datagram, every WORKER_HB_S seconds
+ * (heartbeat.h), with the worker's own VmRSS. Its own magic, so the hub
+ * tells it from a reading by the first four bytes; the reading message and
+ * its checks above are unchanged.
+ */
+#define IPC_WHB_MAGIC   0x31425750u  /* "PWB1" in memory on little-endian */
+#define IPC_WHB_VERSION 1
+
+struct ipc_whb {
+    uint32_t magic;        /*  0 IPC_WHB_MAGIC */
+    uint16_t version;      /*  4 IPC_WHB_VERSION */
+    uint16_t sensor;       /*  6 enum ipc_sensor */
+    uint32_t incarnation;  /*  8 >= 1 */
+    int32_t pid;           /* 12 > 0 */
+    int64_t rss_kb;        /* 16 >= 0, or -1: the worker could not read its own */
+    int64_t t_sent;        /* 24 CLOCK_MONOTONIC ns, >= 0 */
+};
+static_assert(sizeof(struct ipc_whb) == 32, "ipc_whb is a wire format: keep it 32 bytes");
+
+void ipc_whb_init(struct ipc_whb *h, enum ipc_sensor sensor, uint32_t incarnation,
+                  int32_t pid, int64_t rss_kb, int64_t t_sent);
+/* Strict check, like ipc_validate. On IPC_VALID copies into *out (may be NULL). */
+enum ipc_check ipc_whb_validate(const void *buf, size_t len, struct ipc_whb *out);
+/* sendto with MSG_DONTWAIT, like ipc_send. */
+enum ipc_send_result ipc_send_whb(int fd, const struct sockaddr_un *addr, socklen_t addr_len,
+                                  const struct ipc_whb *h);
+/*
+ * ipc_recv, dispatching on magic: 1 a reading in *out, 3 a worker heartbeat
+ * in *hb, 0 nothing queued, 2 rejected (any other magic included), -1 error.
+ */
+int ipc_recv_any(int fd, struct ipc_msg *out, struct ipc_whb *hb, enum ipc_check *why_bad);
+
 #endif

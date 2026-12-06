@@ -148,13 +148,28 @@ int state_save(const char *path, const struct run_state *st)
     return state_save_full(path, st, NULL);
 }
 
-int state_save_full(const char *path, const struct run_state *st,
-                    const struct dry_state *dry)
+/* cnt_ keys (none when `c` is NULL), then the drying model, then the rest. */
+static int save(const char *path, const struct run_state *st, const struct dry_state *dry,
+                const struct hb_counters *c, uint64_t starts)
 {
-    char buf[1024];
+    char buf[2048];
     int d = 0;
-    if (dry)
-        d = snprintf(buf, sizeof buf,
+    if (c) {
+        d = snprintf(buf, sizeof buf, "cnt_starts=%llu\n", (unsigned long long)starts);
+        for (size_t k = 0; k < HB_COUNTER_N && d > 0 && (size_t)d < sizeof buf; k++) {
+            uint64_t v;
+            memcpy(&v, (const char *)c + HB_COUNTER_DESC[k].offset, sizeof v);
+            int n = snprintf(buf + d, sizeof buf - (size_t)d, "cnt_%s=%llu\n",
+                             HB_COUNTER_DESC[k].name, (unsigned long long)v);
+            d = n < 0 ? -1 : d + n;
+        }
+    }
+    if (d < 0 || (size_t)d >= sizeof buf) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (dry) {
+        int n = snprintf(buf + d, sizeof buf - (size_t)d,
                      "dry_b_drop=%lld\ndry_b_s=%lld\ndry_o_drop=%lld\ndry_o_s=%lld\n"
                      "dry_prev=%d\ndry_prev_m=%lld\ndry_prev_t=%lld\ndry_prev_light=%d\n"
                      "dry_settle=%lld\ndry_seen=%lld\ndry_seen_date=%ld\n",
@@ -165,6 +180,8 @@ int state_save_full(const char *path, const struct run_state *st,
                      (long long)dry->prev_moisture, (long long)dry->prev_t,
                      (int)dry->prev_light, (long long)dry->settle_until,
                      (long long)dry->seen_today_s, (long)dry->seen_date);
+        d = n < 0 ? -1 : d + n;
+    }
     if (d < 0 || (size_t)d >= sizeof buf) {
         errno = EOVERFLOW;
         return -1;
@@ -186,6 +203,67 @@ int state_save_full(const char *path, const struct run_state *st,
         return -1;
     }
     return durable_replace(path, buf, (size_t)(d + n));
+}
+
+int state_save_full(const char *path, const struct run_state *st,
+                    const struct dry_state *dry)
+{
+    return save(path, st, dry, NULL, 0);
+}
+
+int state_save_counters(const char *path, const struct run_state *st,
+                        const struct dry_state *dry, const struct hb_counters *c,
+                        uint64_t starts)
+{
+    return save(path, st, dry, c, starts);
+}
+
+bool state_load_counters(const char *path, struct hb_counters *c, uint64_t *starts)
+{
+    memset(c, 0, sizeof *c);
+    *starts = 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    struct hb_counters tmp = { 0 };
+    uint64_t st = 0;
+    size_t loaded = 0;
+    bool whole = true;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        char *eq = strchr(line, '=');
+        if (!nl || !eq) {  /* cut off mid-write, or garbage: trust none of it */
+            whole = false;
+            break;
+        }
+        *nl = '\0';
+        *eq = '\0';
+        if (strncmp(line, "cnt_", 4) != 0)
+            continue;
+        int64_t v;
+        if (!parse_u64(eq + 1, INT64_MAX, &v))
+            continue;  /* bad value: that counter stays zero */
+        if (strcmp(line + 4, "starts") == 0) {
+            st = (uint64_t)v;
+            loaded++;
+            continue;
+        }
+        for (size_t k = 0; k < HB_COUNTER_N; k++)
+            if (strcmp(line + 4, HB_COUNTER_DESC[k].name) == 0) {
+                uint64_t u = (uint64_t)v;
+                memcpy((char *)&tmp + HB_COUNTER_DESC[k].offset, &u, sizeof u);
+                loaded++;
+                break;
+            }  /* unknown cnt_ key: ignored */
+    }
+    whole = whole && !ferror(f);
+    fclose(f);
+    if (!whole)
+        return false;
+    *c = tmp;
+    *starts = st;
+    return loaded == HB_COUNTER_N + 1;
 }
 
 /* Generous bound on |sum_drop|: 100 points every second for a whole window. */

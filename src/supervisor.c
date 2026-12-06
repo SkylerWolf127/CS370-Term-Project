@@ -49,6 +49,7 @@
 
 #include "durable.h"
 #include "exit_codes.h"
+#include "heartbeat.h"
 #include "ipc.h"
 #include "metrics.h"
 #include "worker.h"
@@ -149,20 +150,14 @@ static struct {
     int fatal_code;        /* 0, or the exit code that stopped us */
     int stop_rank;
     time_t started_wall;
+    int64_t started_ns;
+    uint64_t hb_seq;
+    int64_t hb_next;       /* mono deadline of the next periodic heartbeat */
 } S;
 
-static void sup_log(const char *fmt, ...)
+/* Append `n` bytes to the supervisor log and fsync. Failures go to stderr. */
+static void sup_write(const char *line, size_t n)
 {
-    char text[256], line[LOG_LINE_MAX];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(text, sizeof text, fmt, ap);
-    va_end(ap);
-    log_format_note(line, sizeof line - 32, time(NULL), text);
-    size_t n = strlen(line);
-    /* mono= lets experiments line these up with metrics CSV timestamps. */
-    snprintf(line + n, sizeof line - n, " mono=%lld\n", (long long)mono_ns());
-    n = strlen(line);
     fputs(line, stdout);
     fflush(stdout);
     if (S.log_fd < 0)
@@ -180,6 +175,43 @@ static void sup_log(const char *fmt, ...)
     }
     if (fsync(S.log_fd) != 0)
         fprintf(stderr, "ps-super: fsync %s: %s\n", S.cfg->log_path, strerror(errno));
+}
+
+static void sup_log(const char *fmt, ...)
+{
+    char text[256], line[LOG_LINE_MAX];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(text, sizeof text, fmt, ap);
+    va_end(ap);
+    log_format_note(line, sizeof line - 32, time(NULL), text);
+    size_t n = strlen(line);
+    /* mono= lets experiments line these up with metrics CSV timestamps. */
+    snprintf(line + n, sizeof line - n, " mono=%lld\n", (long long)mono_ns());
+    sup_write(line, strlen(line));
+}
+
+/* Our own heartbeat: our own /proc/self/status only, never the children's. */
+static void sup_heartbeat(const char *reason)
+{
+    int64_t rss, hwm;
+    hb_read_self(&rss, &hwm);  /* -1: prints NA */
+    struct hb_child kids[SUP_MAX_CHILDREN];
+    for (int i = 0; i < S.n; i++)
+        kids[i] = (struct hb_child){ S.ch[i].spec->name,
+                                     S.ch[i].state == CH_RUNNING ? (int32_t)S.ch[i].pid : 0,
+                                     S.ch[i].restarts };
+    struct hb_super h = {
+        .when = time(NULL), .seq = S.hb_seq++, .reason = reason, .pid = (int32_t)getpid(),
+        .uptime_s = (mono_ns() - S.started_ns) / NS_PER_S, .rss_kb = rss, .hwm_kb = hwm,
+        .children = kids, .n_children = S.n,
+    };
+    char line[HB_LINE_MAX];
+    int n = hb_format_super(line, sizeof line - 1, &h);
+    if (n < 0)
+        return;
+    line[n] = '\n';
+    sup_write(line, (size_t)n + 1);
 }
 
 static const char *state_str(enum child_state s)
@@ -423,6 +455,7 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
     S.report = report;
     S.log_fd = -1;
     S.started_wall = time(NULL);
+    S.started_ns = mono_ns();
     if (report)
         memset(report, 0, sizeof *report);
 
@@ -458,6 +491,12 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
     for (int i = 0; i < S.n; i++)  /* hub first: it is listening when readings start */
         start_child(i, false);
     write_status();
+    int64_t hb_ns = (int64_t)cfg->heartbeat_s * NS_PER_S;
+    S.hb_next = INT64_MAX;
+    if (cfg->heartbeat_s > 0) {
+        S.hb_next = mono_ns() + hb_ns;
+        sup_heartbeat("start");
+    }
 
     int64_t run_until = cfg->run_for_ms > 0 ? mono_ns() + cfg->run_for_ms * NS_PER_MS : 0;
     while (!S.stopping) {
@@ -467,6 +506,8 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
                 wake = S.ch[i].restart_at_ns;
         if (run_until && run_until < wake)
             wake = run_until;
+        if (S.hb_next < wake)
+            wake = S.hb_next;
         int got = wait_signals(wake);
         if (got & GOT_CHLD)
             reap();
@@ -487,6 +528,10 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
         }
         if (S.stopping)
             break;
+        if (now >= S.hb_next) {
+            sup_heartbeat("periodic");
+            S.hb_next = next_heartbeat_deadline(S.hb_next, now, hb_ns);
+        }
         bool started = false;
         for (int i = 0; i < S.n; i++)
             if (S.ch[i].state == CH_WAITING && S.ch[i].restart_at_ns <= now) {
@@ -497,6 +542,8 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
             write_status();
     }
 
+    if (cfg->heartbeat_s > 0)
+        sup_heartbeat("stop");  /* the last view of the children, before stopping them */
     stop_group(false, cfg->grace_workers_ms);
     stop_group(true, cfg->grace_hub_ms);
     reap();  /* anything else that was ours */
@@ -509,6 +556,11 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
 }
 
 int sup_main(const char *const *extra, bool metrics)
+{
+    return sup_main_hb(extra, metrics, 0);
+}
+
+int sup_main_hb(const char *const *extra, bool metrics, int heartbeat_s)
 {
     prctl(PR_SET_NAME, "ps-super", 0, 0, 0);
     if (mkdir(STATE_DIR, 0755) != 0 && errno != EEXIST) {
@@ -539,6 +591,7 @@ int sup_main(const char *const *extra, bool metrics)
 
     struct sup_config cfg;
     sup_config_defaults(&cfg);
+    cfg.heartbeat_s = heartbeat_s;
     int n = 0;
     for (; n < SUP_MAX_EXTRA && extra && extra[n]; n++)
         cfg.extra[n] = extra[n];

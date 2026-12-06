@@ -124,7 +124,42 @@ static struct {
     uint64_t tick_no;          /* --metrics tick rows */
     int64_t cam_used;          /* seq the current tick consumed, -1 none */
     uint32_t cam_inc;
+    struct hub_whb_slot whb[IPC_SENSOR_COUNT + 1];  /* worker heartbeats, by sensor */
 } g;
+
+static hub_recv_any_fn g_recv_any;  /* outside g: hub_attach clears g */
+
+void hub_whb_report(const struct hub_whb_slot *s, const char *name, int64_t now,
+                    int64_t stale_ns, struct hb_worker *out)
+{
+    *out = (struct hb_worker){ .name = name };
+    if (!s->seen || now - s->t_recv > stale_ns)
+        return;
+    out->known = true;
+    out->pid = s->hb.pid;
+    out->rss_kb = s->hb.rss_kb;
+    out->age_s = (now - s->t_recv) / NS_PER_S;
+}
+
+/* monitor's heartbeat asks for camera(...) soil(...). */
+static int hub_workers(struct hb_worker *out, int max, int64_t now, int interval_s)
+{
+    int n = 0;
+    int64_t stale = WORKER_HB_STALE_S(interval_s) * NS_PER_S;
+    for (int s = 1; s <= IPC_SENSOR_COUNT && n < max; s++)
+        hub_whb_report(&g.whb[s], sensor_name(s), now, stale, &out[n++]);
+    return n;
+}
+
+void hub_set_recv_any(hub_recv_any_fn fn)
+{
+    g_recv_any = fn;
+}
+
+const struct hub_whb_slot *hub_whb(enum ipc_sensor sensor)
+{
+    return &g.whb[sensor];
+}
 
 /* --metrics: the tick row, once the tick has consumed (or failed) both sensors. */
 static void tick_row(const struct ipc_msg *soil)
@@ -143,8 +178,9 @@ static void drain(void)
 {
     for (;;) {
         struct ipc_msg m;
+        struct ipc_whb hb;
         enum ipc_check bad = IPC_VALID;
-        int r = g.io->recv(&m, &bad);
+        int r = g_recv_any ? g_recv_any(&m, &hb, &bad) : g.io->recv(&m, &bad);
         if (r == 0)
             return;
         if (r < 0) {
@@ -156,6 +192,10 @@ static void drain(void)
         g.recv_warned = false;
         if (r == 2) {
             g.malformed_pending++;  /* counted and dropped, never trusted */
+            continue;
+        }
+        if (r == 3) {  /* a worker heartbeat (validated): the newest per worker */
+            g.whb[hb.sensor] = (struct hub_whb_slot){ true, hb, g.io->mono_ns() };
             continue;
         }
         int64_t t_recv = g.io->mono_ns();
@@ -178,7 +218,7 @@ static void flush_events(void)
             continue;
         snprintf(text, sizeof text, "EVENT worker=%s state=RESTARTED incarnation=%u",
                  sensor_name(s), (unsigned)g.restart_inc[s]);
-        monitor_note(g.mon, text);
+        monitor_note_count(g.mon, text, HB_C_worker_restarts, 1);
         g.restart_inc[s] = 0;
     }
     int64_t now = g.io->mono_ns();
@@ -187,7 +227,8 @@ static void flush_events(void)
             || now - g.malformed_last >= (int64_t)HUB_MALFORMED_REPORT_S * NS_PER_S)) {
         snprintf(text, sizeof text, "EVENT ipc=MALFORMED count=%llu",
                  (unsigned long long)g.malformed_pending);
-        monitor_note(g.mon, text);
+        /* ipc_malformed counts datagrams: the sum of these lines' count= */
+        monitor_note_count(g.mon, text, HB_C_ipc_malformed, g.malformed_pending);
         g.malformed_pending = 0;
         g.malformed_reported = true;
         g.malformed_last = now;
@@ -222,10 +263,12 @@ static bool wait_tick(const volatile sig_atomic_t *abort_flag)
             reload_timing();
             g.reloaded = true;
         }
+        monitor_heartbeat_poll(g.mon);  /* off: does nothing */
         int64_t now = g.io->mono_ns(), wake = 0;
         if (hub_tick_due(&g.cache, &g.timing, now, &wake))
             return true;
-        g.io->wait(wake);
+        int64_t hb = monitor_heartbeat_next();  /* INT64_MAX when off */
+        g.io->wait(hb < wake ? hb : wake);
     }
 }
 
@@ -361,6 +404,8 @@ void hub_attach(struct monitor_state *mon, const struct hub_io *io, clock_now_fn
     monitor_set_hooks(&h);
     monitor_set_soil_gpio(hub_soil_gpio);
     monitor_set_hub_mode(true);
+    monitor_set_mono(io->mono_ns);
+    monitor_set_heartbeat_workers(hub_workers);
 }
 
 void hub_detach(void)
@@ -368,6 +413,9 @@ void hub_detach(void)
     monitor_set_hooks(NULL);
     monitor_set_soil_gpio(NULL);
     monitor_set_hub_mode(false);
+    monitor_set_mono(NULL);
+    monitor_set_heartbeat_workers(NULL);
+    g_recv_any = NULL;
 }
 
 const struct hub_cache *hub_cache(void)
@@ -406,6 +454,11 @@ static int real_recv(struct ipc_msg *out, enum ipc_check *why_bad)
 }
 
 static const struct hub_io REAL_IO = { mono_ns, real_wait, real_recv };
+
+static int real_recv_any(struct ipc_msg *out, struct ipc_whb *hb, enum ipc_check *why_bad)
+{
+    return ipc_recv_any(g_fd, out, hb, why_bad);
+}
 
 static time_t wall_now(void) { return time(NULL); }
 
@@ -446,6 +499,8 @@ int hub_run(const struct config *cfg, const struct soil_config *soil,
     printf("ps-hub: incarnation %u listening on %s\n", (unsigned)incarnation, path);
 
     hub_attach(mon, &REAL_IO, wall_now, cfg->interval_s);
+    if (monitor_heartbeat_interval() > 0)
+        hub_set_recv_any(real_recv_any);
     enum monitor_result r = monitor_run(mon, cfg, soil, day);
     hub_detach();
     close(g_fd);

@@ -15,6 +15,11 @@
  *       the hub: session log, state, verdicts; readings from state/hub.sock
  *   plantsense --worker camera|soil --incarnation N [...same options]
  *       one sensor: reads it on schedule, sends datagrams to the hub
+ *
+ * Every headless form also takes --heartbeat-s N (N >= 1, default
+ * HEARTBEAT_INTERVAL_S = 1800): the soak heartbeat period, so a soak can be
+ * rehearsed in seconds on the Pi. The supervisor forwards it to its children.
+ * The heartbeat is always on headless and never in the menu (heartbeat.h).
  */
 
 #include <errno.h>
@@ -29,6 +34,7 @@
 
 #include "config.h"
 #include "exit_codes.h"
+#include "heartbeat.h"
 #include "hub.h"
 #include "menu.h"
 #include "metrics.h"
@@ -90,12 +96,15 @@ struct args {
     enum process_model model;
     bool metrics;          /* --metrics (monitor) or --metrics=PATH (hub, workers) */
     const char *metrics_path;
+    const char *heartbeat_arg; /* --heartbeat-s N as given, NULL: default */
+    int heartbeat_s;
 };
 
 /* 0 ok, -1 not a command line we accept. */
 static int parse_args(int argc, char **argv, struct args *a)
 {
-    *a = (struct args){ ROLE_MENU, 0, false, PROCESS_MULTI, false, NULL };
+    *a = (struct args){ ROLE_MENU, 0, false, PROCESS_MULTI, false, NULL, NULL,
+                        HEARTBEAT_INTERVAL_S };
     if (argc == 1)
         return 0;
     int i = 2;
@@ -125,6 +134,10 @@ static int parse_args(int argc, char **argv, struct args *a)
         } else if (strncmp(s, "--metrics=", 10) == 0 && a->role != ROLE_MONITOR && s[10]) {
             a->metrics = true;
             a->metrics_path = s + 10;
+        } else if (strcmp(s, "--heartbeat-s") == 0 && i + 1 < argc) {
+            a->heartbeat_arg = argv[++i];
+            if (hb_parse_interval(a->heartbeat_arg, &a->heartbeat_s) != 0)
+                return -1;
         } else if (strcmp(s, "--incarnation") == 0 && i + 1 < argc && a->role != ROLE_MONITOR) {
             char *end;
             errno = 0;
@@ -182,8 +195,12 @@ int main(int argc, char **argv)
         if (a.model_set)
             pc.model = a.model;
         if (pc.model == PROCESS_MULTI) {
-            const char *extra[] = { "--process-model=multi", NULL };
-            return sup_main(extra, a.metrics);
+            const char *extra[] = { "--process-model=multi", NULL, NULL, NULL };
+            if (a.heartbeat_arg) {
+                extra[1] = "--heartbeat-s";
+                extra[2] = a.heartbeat_arg;
+            }
+            return sup_main_hb(extra, a.metrics, a.heartbeat_s);
         }
     }
     if (a.metrics) {  /* never the menu: parse_args only accepts it headless */
@@ -200,15 +217,19 @@ int main(int argc, char **argv)
             fprintf(stderr, "plantsense: cannot open %s: %s (no metrics)\n", path,
                     strerror(errno));
     }
-    if (a.role == ROLE_CAMERA || a.role == ROLE_SOIL)
+    if (a.role == ROLE_CAMERA || a.role == ROLE_SOIL) {
+        worker_set_heartbeat(a.heartbeat_s);
         return worker_run(a.role == ROLE_CAMERA ? IPC_SENSOR_CAMERA : IPC_SENSOR_SOIL,
                           a.incarnation, &cfg, &soil);
+    }
 
     struct monitor_state mon;
     monitor_init(&mon);
     monitor_set_fusion(&fusion);
     monitor_attach_dry_model(true);
     monitor_attach_explain(true);
+    if (headless)  /* hub and in-process --monitor; never the menu */
+        monitor_set_heartbeat(a.heartbeat_s);
     int code = a.role == ROLE_HUB ? hub_run(&cfg, &soil, &day, &mon, a.incarnation)
              : headless           ? run_headless(&cfg, &soil, &day, &mon)
                                   : menu_run(&cfg, &soil, &day, &mon);

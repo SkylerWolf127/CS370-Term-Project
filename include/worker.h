@@ -29,6 +29,13 @@ int64_t next_deadline(int64_t now_ns, int64_t anchor_ns, int64_t period_ns);
 int64_t mono_ns(void);
 
 /*
+ * Heartbeat on (main.c, production): besides its readings, the worker sends
+ * a struct ipc_whb with its own VmRSS at start and then every
+ * WORKER_HB_S(hb_s) seconds on its own absolute schedule. 0: off (default).
+ */
+void worker_set_heartbeat(int hb_s);
+
+/*
  * The worker's whole life. Returns an exit code from exit_codes.h:
  * PS_EXIT_OK after SIGTERM/SIGINT, PS_EXIT_SOCKPATH, PS_EXIT_IO.
  * SIGHUP rereads plantsense.conf (interval, soil backend and calibration);

@@ -186,13 +186,13 @@ int ipc_sender_open(int *fd_out)
     return 0;
 }
 
-enum ipc_send_result ipc_send(int fd, const struct sockaddr_un *addr, socklen_t addr_len,
-                              const struct ipc_msg *m)
+static enum ipc_send_result send_dgram(int fd, const struct sockaddr_un *addr,
+                                       socklen_t addr_len, const void *m, size_t size)
 {
     for (;;) {
-        ssize_t n = sendto(fd, m, sizeof *m, MSG_DONTWAIT | MSG_NOSIGNAL,
+        ssize_t n = sendto(fd, m, size, MSG_DONTWAIT | MSG_NOSIGNAL,
                            (const struct sockaddr *)addr, addr_len);
-        if (n == (ssize_t)sizeof *m)
+        if (n == (ssize_t)size)
             return IPC_SENT;
         if (n >= 0) {        /* datagrams are all or nothing; cannot happen */
             errno = EMSGSIZE;
@@ -205,6 +205,12 @@ enum ipc_send_result ipc_send(int fd, const struct sockaddr_un *addr, socklen_t 
             return IPC_DROPPED;
         return IPC_SEND_ERROR;
     }
+}
+
+enum ipc_send_result ipc_send(int fd, const struct sockaddr_un *addr, socklen_t addr_len,
+                              const struct ipc_msg *m)
+{
+    return send_dgram(fd, addr, addr_len, m, sizeof *m);
 }
 
 int ipc_recv(int fd, struct ipc_msg *out, enum ipc_check *why_bad)
@@ -223,6 +229,72 @@ int ipc_recv(int fd, struct ipc_msg *out, enum ipc_check *why_bad)
         enum ipc_check c = ipc_validate(buf, (size_t)n, out);
         if (c == IPC_VALID)
             return 1;
+        if (why_bad)
+            *why_bad = c;
+        return 2;
+    }
+}
+
+void ipc_whb_init(struct ipc_whb *h, enum ipc_sensor sensor, uint32_t incarnation,
+                  int32_t pid, int64_t rss_kb, int64_t t_sent)
+{
+    memset(h, 0, sizeof *h);
+    h->magic = IPC_WHB_MAGIC;
+    h->version = IPC_WHB_VERSION;
+    h->sensor = (uint16_t)sensor;
+    h->incarnation = incarnation;
+    h->pid = pid;
+    h->rss_kb = rss_kb;
+    h->t_sent = t_sent;
+}
+
+enum ipc_check ipc_whb_validate(const void *buf, size_t len, struct ipc_whb *out)
+{
+    struct ipc_whb h;
+    if (!buf || len != sizeof h)
+        return IPC_E_SIZE;
+    memcpy(&h, buf, sizeof h);
+    if (h.magic != IPC_WHB_MAGIC)
+        return IPC_E_MAGIC;
+    if (h.version != IPC_WHB_VERSION)
+        return IPC_E_VERSION;
+    if (h.sensor < 1 || h.sensor > IPC_SENSOR_COUNT)
+        return IPC_E_SENSOR;
+    if (h.incarnation == 0 || h.pid <= 0 || h.t_sent < 0)
+        return IPC_E_FIELD;
+    if (h.rss_kb < -1)
+        return IPC_E_PAYLOAD;
+    if (out)
+        *out = h;
+    return IPC_VALID;
+}
+
+enum ipc_send_result ipc_send_whb(int fd, const struct sockaddr_un *addr, socklen_t addr_len,
+                                  const struct ipc_whb *h)
+{
+    return send_dgram(fd, addr, addr_len, h, sizeof *h);
+}
+
+int ipc_recv_any(int fd, struct ipc_msg *out, struct ipc_whb *hb, enum ipc_check *why_bad)
+{
+    unsigned char buf[sizeof(struct ipc_msg) + 1];  /* the larger of the two, plus one */
+    static_assert(sizeof(struct ipc_msg) >= sizeof(struct ipc_whb), "buffer size");
+    for (;;) {
+        ssize_t n = recv(fd, buf, sizeof buf, MSG_DONTWAIT | MSG_TRUNC);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return 0;
+        if (n < 0)
+            return -1;
+        size_t len = (size_t)n < sizeof buf ? (size_t)n : sizeof buf;
+        uint32_t magic = 0;
+        if (len >= sizeof magic)
+            memcpy(&magic, buf, sizeof magic);
+        enum ipc_check c = magic == IPC_WHB_MAGIC ? ipc_whb_validate(buf, (size_t)n, hb)
+                                                  : ipc_validate(buf, (size_t)n, out);
+        if (c == IPC_VALID)
+            return magic == IPC_WHB_MAGIC ? 3 : 1;
         if (why_bad)
             *why_bad = c;
         return 2;

@@ -38,6 +38,7 @@
 #include <stdint.h>
 
 #include "dry_model.h"
+#include "heartbeat.h"
 
 #define STATE_DIR   "state"
 #define STATE_PATH  STATE_DIR "/state.txt"
@@ -71,6 +72,24 @@ int state_save(const char *path, const struct run_state *st);
 /* state_save plus the drying model's keys (none when `dry` is NULL). */
 int state_save_full(const char *path, const struct run_state *st,
                     const struct dry_state *dry);
+
+/*
+ * Heartbeat on: state_save_full plus, first of all (optional keys first, see
+ * above), one cnt_<name> key per counter in heartbeat.h and cnt_starts.
+ * Written with every per-tick state write and at a clean stop, so a crash
+ * loses at most the events since the last tick's write.
+ */
+int state_save_counters(const char *path, const struct run_state *st,
+                        const struct dry_state *dry, const struct hb_counters *c,
+                        uint64_t starts);
+
+/*
+ * The cnt_ keys from `path`. A missing file or key, or a bad value, gives
+ * zero for that counter; a line cut off mid-write or without '=' makes the
+ * whole file suspect and gives all zeros. Unknown cnt_ keys are ignored.
+ * Never crashes. true only if every counter and cnt_starts loaded.
+ */
+bool state_load_counters(const char *path, struct hb_counters *c, uint64_t *starts);
 
 /*
  * The drying model from `path`. All dry_ keys present, valid and on whole
