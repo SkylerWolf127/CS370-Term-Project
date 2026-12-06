@@ -15,7 +15,8 @@ As part of the assignment description and requirements, Claude Code was required
 the Raspberry Pi camera and how wet its soil is with a capacitive soil sensor. Every
 reading is logged with a verdict such as `NEEDS MORE LIGHT` or `NEEDS WATER`. It runs
 unattended in the background, survives unplugged sensors, crashes and power cuts, and
-you control it from a text menu.
+you control it from a text menu. What has been verified on the Pi is listed in
+[Verification status](#verification-status).
 
 ## Features so far
 
@@ -42,6 +43,29 @@ you control it from a text menu.
 | M4 | Per-sensor hardware locks (`state/hw.lock`): menu calibration and the background monitor take turns instead of colliding |
 | M4 | Menu header shows each worker's state and restart count (`[workers: hub up \| camera up \| soil up]`) |
 | M4 | `--metrics` timing instrumentation and four scripted experiments (isolation, recovery, overhead, crash loop) with a stdlib-only analyzer (`experiments/`) |
+| M5 | Mechanism D storage experiments: `build/dbench` cost benchmark (D1) and power-cut trials (D2) (`experiments/d_storage/`) |
+
+## Verification status
+
+This table is the single source of truth for what has run on real hardware (Raspberry
+Pi 4B, Pi OS Trixie). Everything else in this README describes behaviour and should
+agree with it. Every row passes `make test` on a desktop with fake hardware.
+
+| Feature | Status | Evidence |
+|---|---|---|
+| Camera light sensing (capture, light level, light verdicts) | Working on the Pi | Reported by user 2026-12-05; transcript not yet in repo |
+| STEMMA I2C soil sensor (moisture, temperature) | Working on the Pi | Reported by user 2026-12-05; transcript not yet in repo |
+| Day/night cycle and calibration (sunrise/sunset, `DAY SUMMARY`, soil dry/wet points, capture-now) | Working on the Pi | Reported by user 2026-12-05; transcript not yet in repo |
+| Fault recovery: camera fault, sensor unplug `LOST`/`RECOVERED`, `kill -9` restart with `RECOVERY` line (`scripts/fault/README.md` procedures 1-4) | Working on the Pi | Reported by user 2026-12-05; transcript not yet in repo |
+| Per-user service and menu panel (`deploy/install.sh`, start/stop/reload from the menu) | Working on the Pi | Reported by user 2026-12-05; transcript not yet in repo |
+| Power-cut recovery: boot-time resume, `RECOVERY` line, intact `plantsense.conf` and `state/state.txt` after a sysrq reboot and a real power pull (`scripts/fault/README.md` procedures 5-6) | Working on the Pi | Reported by user 2026-12-05; transcript not yet in repo |
+| Clock checks `EVENT clock=BEHIND` / `STEPPED` | Implemented; Pi verification pending | Unit tests only (`test_fault`) |
+| Sensor fusion, drying model, `EVENT drying=FAST` | Implemented; Pi verification pending | Unit tests only; thresholds untuned |
+| Mechanism E multi-process mode (supervisor, hub, workers, `hw.lock`) | Working: multi-process path verified under the service on the Pi; experiments E1-E4 pending | Reported by user 2026-12-05; transcript not yet in repo |
+| `--metrics` and experiments E1-E4 | Implemented; Pi verification pending | Desktop with fake sensors only; no results yet |
+| Soak heartbeat and `soak/verify_soak.py` | Implemented; Pi verification pending | Unit tests and `--selftest` only |
+| Mechanism D experiment (D1 cost, D2 power cuts) | Implemented; Pi verification pending | `test_dbench`, `test_dbench_power` (kill -9 control) only; no results yet |
+| Legacy GPIO soil backend | Implemented; Pi verification pending | Unit tests with a fake `gpioget` only |
 
 ---
 
@@ -169,11 +193,14 @@ right way). If `36` doesn't show, recheck the four soil-sensor wires.
 ### 5. Get and build plantsense
 ```sh
 cd ~
-git clone <this repository's URL> CS370-Term-Project
+git clone https://github.com/SkylerWolf127/CS370-Term-Project.git
 cd CS370-Term-Project
 make            # builds build/plantsense
 make test       # hardware-free unit tests; every line should say "0 failures"
 ```
+Clone onto a real disk, not tmpfs. `test_dbench` runs `build/dbench`, which refuses
+tmpfs (see `experiments/d_storage/README.md`), so `make test` fails in a clone under
+a tmpfs `/tmp`. That includes Fedora's default `/tmp`. Your home folder on the Pi is fine.
 
 ### 6. Install the background monitor (once)
 Run this as your **normal user**, without `sudo` in front:
@@ -299,7 +326,8 @@ cd ~ && rm -rf ~/CS370-Term-Project
 
 ```sh
 make            # -> build/plantsense
-make test       # builds and runs every tests/test_*.c; hardware-free
+make test       # builds and runs every tests/test_*.c; hardware-free; not from tmpfs
+make experiments  # build/dbench, the mechanism D harness (make test builds it too)
 make clean
 ```
 
@@ -547,15 +575,12 @@ bright and dim light, `eta=` should change from `learning` to a time.
 
 # Known bugs
 
-- **Untested on real hardware: all M4 recovery features.** This covers the background
-  service, boot-time resume after a power cut, sensor LOST/RECOVERED with real unplugs,
-  `fsync` durability and the clock checks. So far they have only been verified with unit
-  tests and fake hardware on a desktop. The real procedures are in
-  `scripts/fault/README.md`.
-- **Untested on real hardware: sensor fusion, the drying model and `EVENT drying=FAST`.**
-  Verified only with unit tests and fake sensors on a desktop. The thresholds (8-point
-  watering rise, 2× / 2.0 %/h, 3-reading debounce) are untuned guesses until real data
-  exists.
+- **Clock checks (`EVENT clock=BEHIND` / `STEPPED`): implemented; Pi verification
+  pending** (see [Verification status](#verification-status)).
+- **Sensor fusion, the drying model and `EVENT drying=FAST`: implemented; Pi
+  verification pending** (see [Verification status](#verification-status)). The
+  thresholds (8-point watering rise, 2× / 2.0 %/h, 3-reading debounce) are untuned
+  guesses until real data exists.
 - **The ETA ignores daylight-saving changes**: it steps through local clock minutes as
   if every day were 24 hours long.
 - **The `drying=FAST` window is not saved across restarts.** The hour in progress
@@ -564,9 +589,6 @@ bright and dim light, `eta=` should change from `learning` to a time.
   A 1-bit sensor has no percentage to set an optimum for.
 - **The GPIO backend needs libgpiod v2** (`gpioget --numeric -c ...`). With libgpiod
   1.x (e.g. Bookworm) every soil reading fails with `gpioget failed`.
-- **Untested on real hardware: mechanism E** (supervisor, hub, workers, `hw.lock`).
-  Verified only with unit tests, fake hardware and a desktop smoke run. The Pi
-  procedure is in `scripts/mechanism-e.md`.
 - **Calibrating while monitoring with `process_model=inproc`** (items 7, `2 → c`,
   `3 → c`) uses the camera or the sensor at the same moment as the monitor. One of the
   monitor's readings may fail with an error line. It recovers on the next reading, and it
@@ -574,8 +596,8 @@ bright and dim light, `eta=` should change from `learning` to a time.
   workers take turns through `state/hw.lock` instead.
 - **Mechanism E cuts error reasons to 63 characters**, so the I2C permission hint
   reads `... (add the user to the` in `multi` mode.
-- **Untested on real hardware: `--metrics` and all four experiment scripts.** They have
-  only been checked on a desktop with fake sensors and a handful of samples. No results
+- **`--metrics`, experiments E1-E4 and the mechanism D experiment: implemented; Pi
+  verification pending** (see [Verification status](#verification-status)). No results
   exist yet.
 - **GPIO backend in `multi` mode:** a missing soil reading logs `soil=ERROR(read failed)`
   instead of the specific reason (the GPIO line format has no room for one). The detail
@@ -650,6 +672,8 @@ bright and dim light, `eta=` should change from `learning` to a time.
   verification procedure for the Pi.
 - `experiments/README.md`: the four experiments (hypothesis, falsification, controls,
   N, blank result tables).
+- `experiments/d_storage/README.md`: mechanism D, the storage cost benchmark (D1) and
+  the power-cut trials (D2).
 - `include/metrics.h`: the `--metrics` CSV row formats.
 - `deploy/plantsense.service.in`: the service settings, each with a one-line reason.
 - `include/exit_codes.h`, `include/*.h`: interfaces and design notes.

@@ -12,7 +12,8 @@ when the power goes out mid-write.
 
 **Every number in a report comes from running these scripts on the Pi.** Nothing in
 this directory has a result yet, and the result tables below stay blank until you fill
-them in from `summary.md`. The shipped policy does not change. Batching and the naive
+them in from `summary.md`. Status: implemented; Pi verification pending (see the main
+README's [Verification status](../../README.md#verification-status)). The shipped policy does not change. Batching and the naive
 state writer are experimental ablations that exist only in this harness.
 
 > **Warnings: read these before D2**
@@ -87,6 +88,9 @@ dbench env --dir D
   - `MISSING`: no file
 
 ### Build and test (any Linux machine, no hardware)
+
+Run these from a clone on a real disk. `make test` runs `build/dbench`, which refuses
+tmpfs, so a clone under a tmpfs `/tmp` fails `test_dbench`.
 
 ```sh
 make && make test                 # make test also builds build/dbench

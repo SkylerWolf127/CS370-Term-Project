@@ -5,7 +5,8 @@ sensor: `scripts/mechanism-e.md`) with `process_model=inproc` (the original
 single-process loop, the baseline). **Every number in a report comes from
 running these scripts on the Pi.** Nothing here has a result yet, and the
 tables at the end of each section are blank until you fill them in from
-`summary.md`.
+`summary.md`. Status: implemented; Pi verification pending (see the main README's
+[Verification status](../README.md#verification-status)).
 
 ## How the scripts work
 
