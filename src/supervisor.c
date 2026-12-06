@@ -50,6 +50,7 @@
 #include "durable.h"
 #include "exit_codes.h"
 #include "ipc.h"
+#include "metrics.h"
 #include "worker.h"
 
 #define NS_PER_MS ((int64_t)1000000)
@@ -507,7 +508,7 @@ int sup_run(const struct sup_config *cfg, struct sup_report *report)
     return S.fatal_code;
 }
 
-int sup_main(const char *const *extra)
+int sup_main(const char *const *extra, bool metrics)
 {
     prctl(PR_SET_NAME, "ps-super", 0, 0, 0);
     if (mkdir(STATE_DIR, 0755) != 0 && errno != EEXIST) {
@@ -538,9 +539,22 @@ int sup_main(const char *const *extra)
 
     struct sup_config cfg;
     sup_config_defaults(&cfg);
-    for (int i = 0; i < SUP_MAX_EXTRA && extra && extra[i]; i++)
-        cfg.extra[i] = extra[i];
+    int n = 0;
+    for (; n < SUP_MAX_EXTRA && extra && extra[n]; n++)
+        cfg.extra[n] = extra[n];
+    static char mpath[128], marg[160];
+    if (metrics && n < SUP_MAX_EXTRA) {
+        metrics_default_path(mpath, sizeof mpath, time(NULL));
+        if (metrics_open(mpath, METRICS_SUPER, true) != 0) {
+            fprintf(stderr, "ps-super: cannot open %s: %s\n", mpath, strerror(errno));
+        } else {
+            snprintf(marg, sizeof marg, "--metrics=%s", mpath);
+            cfg.extra[n++] = marg;
+            printf("ps-super: metrics in %s\n", mpath);
+        }
+    }
     int code = sup_run(&cfg, NULL);
+    metrics_close();
     state_unlock(&lock_fd);
     return code;
 }

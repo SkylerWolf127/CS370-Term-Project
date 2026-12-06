@@ -111,8 +111,9 @@ int sup_run(const struct sup_config *c, struct sup_report *report);
  * The --monitor entry point for process_model=multi: names the process
  * ps-super, creates state/ and logs/, takes state/plantsense.lock (exit
  * PS_EXIT_LOCKED if taken), checks the socket path fits (PS_EXIT_SOCKPATH),
- * then sup_run with the defaults and `extra` forwarded.
+ * then sup_run with the defaults and `extra` forwarded. `metrics`: create
+ * logs/metrics_<now>.csv and forward --metrics=<that path> as well.
  */
-int sup_main(const char *const *extra);
+int sup_main(const char *const *extra, bool metrics);
 
 #endif

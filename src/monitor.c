@@ -12,6 +12,7 @@
 #include "camera.h"
 #include "dry_model.h"
 #include "explain.h"
+#include "metrics.h"
 #include "sig.h"
 #include "soil.h"
 #include "soil_i2c.h"
@@ -454,7 +455,10 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         fixed4_t level = 0;
         char why[160];
         char line[LOG_LINE_MAX];
+        struct metrics_inproc mi = { .t_sched = metrics_stamp() };  /* --metrics only */
+        mi.cam_start = mi.t_sched;
         int rc = g_hooks.camera(&level, CAM_TIMEOUT_MS, sig_flag(), why, sizeof why);
+        mi.cam_done = metrics_stamp();
         time_t now = g_hooks.now();
 
         if (g_prev_tick != 0 && clock_stepped(g_prev_tick, now, cfg->interval_s)) {
@@ -499,6 +503,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         fixed4_t moisture = 0;
         const char *soil_verdict = NULL;
         char swhy[128];
+        mi.soil_start = metrics_stamp();
         if (soil_cfg->backend == SOIL_BACKEND_GPIO) {
             soil_state_t soil = SOIL_WET;
             int soil_rc = g_soil_gpio(&soil);
@@ -522,6 +527,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             soil_ok = soil_rc == SOIL_I2C_OK;
             soil_aborted = soil_rc == SOIL_I2C_E_ABORTED;
         }
+        mi.soil_done = metrics_stamp();
         /* Failure lines get no daylight fields; the tick still counted as zero. */
         if (day->enabled && rc == CAM_OK)
             log_append_daylight(line, sizeof line, dt.now, g_day.today_s, day->light_tenths);
@@ -612,6 +618,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         if (!soil_aborted && track(m, &g_soil, "soil", soil_ok, now, swhy) != 0)
             return MONITOR_E_IO;
         save_state(m, true, now);
+        metrics_inproc_tick(&mi, rc, soil_ok ? 0 : -1);
 
         if (rc == CAM_E_ABORTED)
             break;

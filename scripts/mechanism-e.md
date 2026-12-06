@@ -20,9 +20,15 @@ come from `prctl(PR_SET_NAME)`.
 
 | Command | Who runs it |
 |---|---|
-| `plantsense --monitor [--process-model=multi\|inproc]` | systemd (or you) |
-| `plantsense --hub --incarnation N [--process-model=multi]` | the supervisor only |
-| `plantsense --worker camera\|soil --incarnation N [...]` | the supervisor only |
+| `plantsense --monitor [--process-model=multi\|inproc] [--metrics]` | systemd (or you) |
+| `plantsense --hub --incarnation N [--process-model=multi] [--metrics=PATH]` | the supervisor only |
+| `plantsense --worker camera\|soil --incarnation N [...] [--metrics=PATH]` | the supervisor only |
+
+`--metrics` (experiments only, never a config key): the supervisor creates
+`logs/metrics_<YYYYMMDD_HHMMSS>.csv` and passes `--metrics=<that file>` to every
+child. Workers write `read` rows, the hub writes `recv` and `tick` rows. With
+`inproc` the one process writes `read` and `tick` rows. Row formats are in
+`include/metrics.h`, and `experiments/README.md` explains their use.
 
 `--hub` refuses to start unless something holds `state/plantsense.lock` (exit 7):
 it must never unlink a socket another hub owns. `--incarnation` is required for

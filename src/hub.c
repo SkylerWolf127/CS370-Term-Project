@@ -14,6 +14,7 @@
 
 #include "camera.h"
 #include "exit_codes.h"
+#include "metrics.h"
 #include "sig.h"
 #include "soil.h"
 #include "soil_i2c.h"
@@ -120,7 +121,22 @@ static struct {
     bool malformed_reported;
     int64_t malformed_last;    /* mono ns of the last MALFORMED line */
     bool recv_warned;
+    uint64_t tick_no;          /* --metrics tick rows */
+    int64_t cam_used;          /* seq the current tick consumed, -1 none */
+    uint32_t cam_inc;
 } g;
+
+/* --metrics: the tick row, once the tick has consumed (or failed) both sensors. */
+static void tick_row(const struct ipc_msg *soil)
+{
+    if (metrics_role() != METRICS_HUB)
+        return;
+    char row[METRICS_LINE_MAX];
+    if (metrics_format_tick(row, sizeof row, ++g.tick_no, g.tick_now, g.cam_used,
+                            soil ? (int64_t)soil->seq : -1, g.cam_inc,
+                            soil ? soil->incarnation : 0) > 0)
+        metrics_write(row);
+}
 
 /* Move everything queued into the cache. Never blocks. */
 static void drain(void)
@@ -142,8 +158,14 @@ static void drain(void)
             g.malformed_pending++;  /* counted and dropped, never trusted */
             continue;
         }
-        if (hub_cache_put(&g.cache, &m, g.io->mono_ns()))
+        int64_t t_recv = g.io->mono_ns();
+        if (hub_cache_put(&g.cache, &m, t_recv))
             g.restart_inc[m.sensor] = m.incarnation;
+        char row[METRICS_LINE_MAX];
+        if (metrics_role() == METRICS_HUB
+            && metrics_format_recv(row, sizeof row, sensor_name(m.sensor), m.incarnation, m.seq,
+                                   m.t_done, t_recv) > 0)
+            metrics_write(row);
     }
 }
 
@@ -249,10 +271,14 @@ static int hub_camera(fixed4_t *level, int timeout_ms, const volatile sig_atomic
     int64_t now = g.io->mono_ns();
     g.timing.last_tick = now;
     g.tick_now = now;
+    g.cam_used = -1;
+    g.cam_inc = 0;
     struct ipc_msg m;
     if (hub_cache_take(&g.cache, IPC_SENSOR_CAMERA, now, g.timing.max_age_ns, &m,
                        why, why_len) != 0)
         return CAM_E_TIMEOUT;  /* any failure status: the text is what gets logged */
+    g.cam_used = m.seq;
+    g.cam_inc = m.incarnation;
     snprintf(why, why_len, "%s", m.reason);
     if (m.status != CAM_OK)
         return m.status;
@@ -263,8 +289,11 @@ static int hub_camera(fixed4_t *level, int timeout_ms, const volatile sig_atomic
 static int soil_take(struct ipc_msg *m, uint8_t kind, char *why, size_t why_len)
 {
     if (hub_cache_take(&g.cache, IPC_SENSOR_SOIL, g.tick_now, g.timing.max_age_ns, m,
-                       why, why_len) != 0)
+                       why, why_len) != 0) {
+        tick_row(NULL);
         return -1;
+    }
+    tick_row(m);
     if (m->soil_kind != kind) {  /* only right after a reload changed soil_backend */
         snprintf(why, why_len, "soil worker used the %s backend, expected %s",
                  m->soil_kind == IPC_SOIL_GPIO ? "gpio" : "i2c",

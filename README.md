@@ -295,6 +295,7 @@ make clean
 | `build/plantsense` | Menu (the control panel described above) |
 | `build/plantsense --monitor` | Headless monitor. This is what the service runs; you don't normally run it yourself. SIGTERM/SIGINT → clean exit 0; SIGHUP → reload `plantsense.conf` |
 | `build/plantsense --monitor --process-model=inproc` | The same, as one process (the pre-mechanism-E loop). `multi`, the default, runs a supervisor, a hub and one worker per sensor: see `scripts/mechanism-e.md` |
+| `build/plantsense --monitor --metrics` | Either model, plus timing rows (CLOCK_MONOTONIC ns) in `logs/metrics_<YYYYMMDD_HHMMSS>.csv` for the experiments in `experiments/README.md`. Command line only; the session log is unchanged |
 
 ## Exit codes (`include/exit_codes.h`)
 | Code | Meaning |
@@ -325,6 +326,8 @@ All relative to the repo folder.
 | `state/plantsense.lock` | Single-instance lock. Safe to leave alone; the lock is released whenever the process exits |
 | `state/hub.sock`, `state/hw.lock` | Mechanism E: the hub's datagram socket, and per-sensor locks so the menu and the monitor never read a sensor at the same time |
 | `state/supervisor.txt`, `logs/supervisor.log` | Mechanism E: each child's pid, restarts and last exit; the supervisor's own log (`scripts/mechanism-e.md`) |
+| `logs/metrics_*.csv` | Only with `--metrics`: per-reading and per-tick timing rows (`include/metrics.h`) |
+| `experiments/results/` | Output of the experiment scripts (not committed) |
 | `/tmp/plantsense_XXXXXX` | Camera temp image, deleted after every capture (stale ones are removed at start) |
 
 ## `plantsense.conf` keys

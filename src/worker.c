@@ -13,6 +13,7 @@
 #include "camera.h"
 #include "exit_codes.h"
 #include "hwlock.h"
+#include "metrics.h"
 #include "sig.h"
 #include "soil.h"
 #include "soil_i2c.h"
@@ -205,6 +206,11 @@ int worker_run(enum ipc_sensor sensor, uint32_t incarnation, const struct config
             fprintf(stderr, "ps-%s: send to hub failed: %s (will keep trying)\n", name,
                     strerror(errno));
         send_warned = sr == IPC_SEND_ERROR;
+        char row[METRICS_LINE_MAX];
+        if (metrics_role() == METRICS_WORKER
+            && metrics_format_read(row, sizeof row, "multi", name, incarnation, m.seq, m.t_sched,
+                                   m.t_start, m.t_done, m.status == 0, m.status) > 0)
+            metrics_write(row);
         /* After the read, not after the old deadline: overruns skip slots. */
         next = next_deadline(mono_ns(), 0, period);
     }
