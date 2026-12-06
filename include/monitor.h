@@ -54,6 +54,13 @@ void monitor_set_hooks(const struct monitor_hooks *h);
  */
 void monitor_set_fusion(const struct fusion_config *f);
 
+/*
+ * Attach the drying model (eta=, dry_bright=, dry_other=, EVENT watering,
+ * dry_ keys in state/state.txt). Off until called; only main.c attaches it,
+ * so callers of the plain loop see exactly the fusion-only lines.
+ */
+void monitor_attach_dry_model(bool attach);
+
 /* Current camera / soil health (either pointer may be NULL). */
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil);
 

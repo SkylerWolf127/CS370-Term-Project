@@ -10,6 +10,7 @@
 #include <time.h>
 
 #include "camera.h"
+#include "dry_model.h"
 #include "sig.h"
 #include "soil.h"
 #include "soil_i2c.h"
@@ -35,6 +36,11 @@ static struct sensor_health g_cam, g_soil;
 /* Fusion: off until main.c says otherwise (see monitor.h). */
 static struct fusion_config g_fusion_cfg = { false };
 static struct fusion_state g_fusion;
+/* The drying model: learned over days, so it lives in state/state.txt.
+ * Opt-in (monitor_attach_dry_model): detached, the loop is exactly the
+ * Phase A loop, with no dry_ keys, eta= fields or watering EVENTs. */
+static struct dry_state g_dry;
+static bool g_dry_attached;
 
 static bool g_started;      /* lock taken and recovery done this process */
 static int g_lock_fd = -1;
@@ -76,6 +82,11 @@ void monitor_set_fusion(const struct fusion_config *f)
     g_fusion_cfg = *f;
 }
 
+void monitor_attach_dry_model(bool attach)
+{
+    g_dry_attached = attach;
+}
+
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil)
 {
     if (camera)
@@ -103,6 +114,7 @@ void monitor_init(struct monitor_state *m)
     light_stats_init(&m->stats);
     m->soil_id_checked = false;
     daylight_state_init(&g_day);
+    dry_state_init(&g_dry);
     health_init(&g_cam);
     health_init(&g_soil);
     g_started = false;
@@ -164,7 +176,7 @@ static void save_state(const struct monitor_state *m, bool running, time_t tick)
     size_t n = strlen(base);  /* "session_YYYYMMDD_HHMMSS.txt": always fits */
     if (n < sizeof st.session)
         memcpy(st.session, base, n + 1);
-    if (state_save(STATE_PATH, &st) != 0) {
+    if (state_save_full(STATE_PATH, &st, g_dry_attached ? &g_dry : NULL) != 0) {
         if (!g_state_warned)
             fprintf(stderr, "WARNING: cannot write %s: %s (will keep trying)\n",
                     STATE_PATH, strerror(errno));
@@ -233,6 +245,10 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
     }
 
     time_t now = g_hooks.now();
+    /* Bad or missing dry_ keys: learn from zero. A long gap since prev_t
+     * is skipped by the model itself (MAX_GAP_FACTOR). */
+    state_load_dry(STATE_PATH, &g_dry);
+    bool light_restored = false;
     char light[64] = "";
     if (ls == STATE_LOADED) {
         if (!day->enabled) {
@@ -247,11 +263,17 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
             g_day.today_s = prev.light_today_s;
             g_day.had_day_tick = true;
             g_day.summary_done = prev.light_summary_done;
+            light_restored = true;
             char h[16];
             snprintf(light, sizeof light, "restored(%sh)",
                      daylight_format_tenths(daylight_seconds_to_tenths(g_day.today_s),
                                             h, sizeof h));
         }
+    }
+
+    if (!light_restored) {  /* p = light_today / seen: both or neither */
+        g_dry.seen_today_s = 0;
+        g_dry.seen_date = 0;
     }
 
     if (log_open(&m->log, LOG_DIR, now) != 0) {
@@ -435,7 +457,8 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         }
 
         /* Independent of the camera: either sensor can fail alone. */
-        bool soil_ok, soil_aborted;
+        bool soil_ok, soil_aborted, have_moisture = false;
+        fixed4_t moisture = 0;
         const char *soil_verdict = NULL;
         char swhy[128];
         if (soil_cfg->backend == SOIL_BACKEND_GPIO) {
@@ -453,6 +476,8 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             if (soil_rc == SOIL_I2C_OK) {
                 soil_verdict = soil_i2c_verdict(r.moisture, soil_cfg->optimal,
                                                 SOIL_I2C_DEADBAND);
+                have_moisture = true;
+                moisture = r.moisture;
                 log_append_soil_i2c(line, sizeof line, NULL, &r, soil_verdict);
             } else
                 log_append_soil_i2c(line, sizeof line, swhy, NULL, NULL);
@@ -463,13 +488,14 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         if (day->enabled && rc == CAM_OK)
             log_append_daylight(line, sizeof line, dt.now, g_day.today_s, day->light_tenths);
 
-        /* Fusion: one decision from both sensors, appended at the very end. */
-        char event[LOG_LINE_MAX] = "";
+        /* Fusion: decisions from both sensors, appended at the very end. */
+        char events[2][LOG_LINE_MAX];  /* plant EVENT, watering EVENT */
+        int n_events = 0;
         if (fusion_v.enabled) {
+            struct daylight_clock lc = local_clock(now);
             struct fusion_input in = {
                 .light_ok = rc == CAM_OK,
-                .light = fusion_light_class(level, cfg->optimal_light, day,
-                                            local_clock(now).minutes),
+                .light = fusion_light_class(level, cfg->optimal_light, day, lc.minutes),
                 .light_needs_more = light_more,
                 .soil = FUSION_SOIL_OK,
             };
@@ -478,14 +504,47 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             enum plant_status was;
             enum plant_status ps = fusion_step(&g_fusion, &in, &changed, &was);
             log_append_plant(line, sizeof line, plant_status_str(ps));
+            char text[96];
             if (changed) {
-                char text[96];
                 snprintf(text, sizeof text, "EVENT plant=%s was=%s", plant_status_str(ps),
                          plant_status_str(was));
-                log_format_note(event, sizeof event, now, text);
+                log_format_note(events[n_events++], LOG_LINE_MAX, now, text);
             }
         } else {
             fusion_state_init(&g_fusion);  /* switched back on later: no stale EVENT */
+        }
+        /* Phase B, only when attached: its own step, its own EVENT, and a
+         * suffix after the finished Phase A line. */
+        if (fusion_v.enabled && g_dry_attached) {
+            struct daylight_clock lc = local_clock(now);
+            char text[96];
+            struct dry_input din = {
+                .now = (int64_t)now, .local = lc, .day = day, .interval_s = cfg->interval_s,
+                .light_ok = rc == CAM_OK,
+                .light = fusion_light_class(level, cfg->optimal_light, day, lc.minutes),
+                .soil_ok = soil_ok && have_moisture, .moisture = moisture,
+            };
+            struct dry_result dres;
+            dry_update(&g_dry, &din, &dres);
+            if (dres.watering) {
+                char rise[FIXED4_STR_LEN];
+                snprintf(text, sizeof text, "EVENT watering detected rise=%s",
+                         fixed4_format(dres.rise, rise, sizeof rise));
+                log_format_note(events[n_events++], LOG_LINE_MAX, now, text);
+            }
+            struct dry_eta_input ein = {
+                .day = day, .minutes = lc.minutes, .soil_ok = din.soil_ok,
+                .moisture = moisture, .optimal_soil = soil_cfg->optimal,
+                .light_today_s = g_day.today_s,
+            };
+            struct dry_eta eta;
+            fixed4_t rb, ro;
+            char etabuf[24];
+            dry_eta(&g_dry, &ein, &eta);
+            bool rb_ok = dry_rate(&g_dry.bucket[DRY_BRIGHT], &rb);
+            bool ro_ok = dry_rate(&g_dry.bucket[DRY_OTHER], &ro);
+            log_append_drying(line, sizeof line, dry_eta_format(&eta, etabuf, sizeof etabuf),
+                              rb_ok ? &rb : NULL, ro_ok ? &ro : NULL);
         }
         if (dt.summary) {
             char sum[LOG_LINE_MAX];
@@ -496,8 +555,9 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         }
         if (emit(m, line) != 0)
             return MONITOR_E_IO;
-        if (event[0] != '\0' && emit(m, event) != 0)
-            return MONITOR_E_IO;
+        for (int i = 0; i < n_events; i++)
+            if (emit(m, events[i]) != 0)
+                return MONITOR_E_IO;
 
         /* Our own Ctrl-C/SIGTERM is not a sensor fault. */
         if (rc != CAM_E_ABORTED

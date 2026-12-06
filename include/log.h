@@ -55,6 +55,11 @@ void log_append_soil_i2c(char *buf, size_t len, const char *err,
 
 /* Fusion on: append " plant=<STATUS>" to the finished tick line. */
 void log_append_plant(char *buf, size_t len, const char *status);
+/* Then " eta=<eta> dry_bright=<rate|NA>%/h dry_other=<rate|NA>%/h", inserted
+ * before a trailing '\n' if the line has one. A NULL rate prints NA (still
+ * learning). Too long for `len`: the line is left unchanged. */
+void log_append_drying(char *buf, size_t len, const char *eta, const fixed4_t *bright,
+                       const fixed4_t *other);
 
 /* "... EVENT sensor=soil state=LOST ticks=3 reason=<reason>" */
 void log_format_event_lost(char *buf, size_t len, time_t when, const char *sensor,

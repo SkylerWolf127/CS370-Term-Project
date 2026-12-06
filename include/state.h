@@ -17,6 +17,17 @@
  *   light_today=9000                   seconds of bright light that day
  *   light_summary_done=0               DAY SUMMARY already written that day
  *
+ * Before all of those, the drying model (dry_model.h), all optional:
+ *   dry_b_drop=12000 dry_b_s=7200      bright bucket: drop (0.0001 points), seconds
+ *   dry_o_drop=-40 dry_o_s=3600        other (dim + night) bucket
+ *   dry_prev=1                         a valid previous moisture reading exists
+ *   dry_prev_m=512345 dry_prev_t=...   that reading and its epoch seconds
+ *   dry_prev_light=0                   0 bright, 1 other, 2 unknown
+ *   dry_settle=0                       epoch seconds the drainage period ends
+ *   dry_seen=3600 dry_seen_date=...    daytime seconds seen on that local date
+ * (one per line). Missing or bad dry_ keys only reset the model to zero
+ * (state_load_dry); they never make the file corrupt for state_load.
+ *
  * The optional keys only feed the menu's status line; a file without
  * them still loads (started=0, both OK). They are written first so that
  * truncating the file anywhere always drops a required key.
@@ -25,6 +36,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "dry_model.h"
 
 #define STATE_DIR   "state"
 #define STATE_PATH  STATE_DIR "/state.txt"
@@ -55,6 +68,16 @@ enum state_load_result state_load(const char *path, struct run_state *st,
 
 /* Atomic: temp file, fsync, rename, fsync dir. 0 ok, -1 with errno set. */
 int state_save(const char *path, const struct run_state *st);
+/* state_save plus the drying model's keys (none when `dry` is NULL). */
+int state_save_full(const char *path, const struct run_state *st,
+                    const struct dry_state *dry);
+
+/*
+ * The drying model from `path`. All dry_ keys present, valid and on whole
+ * lines -> true. Otherwise (missing file, old file, corrupt or truncated)
+ * -> false and `dry` reset to zero: learning starts over. Never crashes.
+ */
+bool state_load_dry(const char *path, struct dry_state *dry);
 
 /*
  * flock(LOCK_EX | LOCK_NB) on `path`, creating it if needed. The fd is
