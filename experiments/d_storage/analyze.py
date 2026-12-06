@@ -4,6 +4,7 @@
 Python 3 standard library only. Run in isolated mode:
 
     python3 -I experiments/d_storage/analyze.py bench  RESULTS_DIR [--interval-s S]
+    python3 -I experiments/d_storage/analyze.py trials RESULTS_DIR
     python3 -I experiments/d_storage/analyze.py --selftest
 
 bench reads RESULTS_DIR/latency.csv (arm,run,i,latency_ns, from dbench --csv)
@@ -11,6 +12,14 @@ and RESULTS_DIR/runs.csv (arm,run,lines,wall_ns,sectors_before,sectors_after,
 from bench.sh) and prints Markdown tables. Percentiles are nearest-rank (the
 ceil(p n)-th smallest value). A p99 with n < 100 or a p95 with n < 20 is
 flagged "n too small". Nothing is estimated: a missing value prints "-".
+
+trials reads what power_trials.sh writes in RESULTS_DIR, whichever exist:
+    results.csv          arm,trial,last_ack,present_max,lost_acked,holes,torn_tail,
+                         bad_checksums,file_missing
+    state_results.csv    arm,trial,last_ack,class,seq,leftover_tmp
+    product_results.csv  trial,recovery_first,gap_s,gap_max_s,gap_plausible,
+                         partial_flag,old_ends_newline,partial_ok,old_prefix_ok,
+                         state_parses,service_running
 """
 
 import argparse
@@ -120,6 +129,87 @@ def cmd_bench(directory, interval_s):
     return 0
 
 
+# ---- trials -----------------------------------------------------------------
+
+STATE_CLASSES = ["OK_LATEST", "OK_OLD", "TORN", "EMPTY", "MISSING"]
+PRODUCT_CHECKS = ["recovery_first", "gap_plausible", "partial_ok", "old_prefix_ok",
+                  "state_parses", "service_running"]
+
+
+def read_csv(path):
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="ascii") as f:
+        return list(csv.DictReader(f))
+
+
+def frac(k, n):
+    return f"{k}/{n}" if n else "-"
+
+
+def trials_report(log_rows, state_rows, product_rows):
+    out = []
+    if log_rows is not None:
+        out += ["### Log arms: acknowledged lines lost", "",
+                "| arm | n | trials with any loss | lost_acked min | median | max "
+                "| trials with holes | torn tail | bad checksums | file missing |",
+                "|---|---|---|---|---|---|---|---|---|---|"]
+        by = {}
+        for r in log_rows:
+            by.setdefault(r["arm"], []).append(r)
+        for arm in sorted(by, key=arm_key):
+            rs = by[arm]
+            lost = [int(r["lost_acked"]) for r in rs]
+            n = len(rs)
+
+            def count(col):
+                return frac(sum(1 for r in rs if int(r[col]) > 0), n)
+            out.append(f"| {arm} | {n} | {count('lost_acked')} | {min(lost)} "
+                       f"| {fmt(statistics.median(lost), 1)} | {max(lost)} | {count('holes')} "
+                       f"| {count('torn_tail')} | {count('bad_checksums')} "
+                       f"| {count('file_missing')} |")
+        out.append("")
+    if state_rows is not None:
+        out += ["### State arms: what the file held after the cut", "",
+                "| arm | n | " + " | ".join(STATE_CLASSES) + " | trials with leftover .tmp |",
+                "|---|---|" + "---|" * len(STATE_CLASSES) + "---|"]
+        by = {}
+        for r in state_rows:
+            by.setdefault(r["arm"], []).append(r)
+        for arm in sorted(by, key=arm_key):
+            rs = by[arm]
+            counts = [str(sum(1 for r in rs if r["class"] == c)) for c in STATE_CLASSES]
+            tmp = sum(1 for r in rs if int(r["leftover_tmp"]) > 0)
+            out.append(f"| {arm} | {len(rs)} | " + " | ".join(counts) + f" | {tmp} |")
+        unknown = sorted({r["class"] for r in state_rows} - set(STATE_CLASSES))
+        if unknown:
+            out.append(f"\nwarning: unknown classes {unknown}")
+        out.append("")
+    if product_rows is not None:
+        n = len(product_rows)
+        out += ["### Product arm: the real recovery code", "",
+                "| check | passed |", "|---|---|"]
+        for c in PRODUCT_CHECKS:
+            out.append(f"| {c} | {frac(sum(1 for r in product_rows if r[c] == '1'), n)} |")
+        gaps = [int(r["gap_s"]) for r in product_rows if r["gap_s"] not in ("", "NA")]
+        out.append(f"| gap_s min / median / max | "
+                   f"{fmt(min(gaps)) if gaps else '-'} / "
+                   f"{fmt(statistics.median(gaps), 1) if gaps else '-'} / "
+                   f"{fmt(max(gaps)) if gaps else '-'} |")
+        out.append("")
+    if not out:
+        out.append("no results.csv, state_results.csv or product_results.csv found")
+    return out
+
+
+def cmd_trials(directory):
+    rep = trials_report(read_csv(os.path.join(directory, "results.csv")),
+                        read_csv(os.path.join(directory, "state_results.csv")),
+                        read_csv(os.path.join(directory, "product_results.csv")))
+    print("\n".join(rep))
+    return 0
+
+
 # ---- selftest ---------------------------------------------------------------
 
 def selftest_bench(check):
@@ -158,6 +248,54 @@ def selftest_bench(check):
     check(any("(n too small)" in line for line in small), "small n flagged")
 
 
+def selftest_trials(check):
+    log_csv = ("arm,trial,last_ack,present_max,lost_acked,holes,torn_tail,bad_checksums,"
+               "file_missing\n"
+               "each,1,100,100,0,0,0,0,0\n"
+               "each,2,90,91,0,0,1,0,0\n"
+               "nosync,1,200,150,50,0,0,0,0\n"
+               "nosync,2,200,190,10,0,0,0,0\n"
+               "nosync,3,200,200,0,0,0,0,0\n"
+               "nosync,4,80,0,80,0,0,0,1\n"
+               "batch5,1,50,46,4,0,0,0,0\n"
+               "batch5,2,50,50,0,1,0,2,0\n")
+    state_csv = ("arm,trial,last_ack,class,seq,leftover_tmp\n"
+                 "atomic,1,10,OK_LATEST,10,0\n"
+                 "atomic,2,10,OK_OLD,9,1\n"
+                 "naive,1,10,EMPTY,-1,0\n"
+                 "naive,2,10,TORN,-1,0\n"
+                 "naive,3,10,OK_LATEST,10,0\n")
+    prod_csv = ("trial,recovery_first,gap_s,gap_max_s,gap_plausible,partial_flag,"
+                "old_ends_newline,partial_ok,old_prefix_ok,state_parses,service_running\n"
+                "1,1,70,200,1,0,1,1,1,1,1\n"
+                "2,1,90,200,1,0,1,1,0,1,1\n"
+                "3,0,NA,200,0,0,1,1,1,1,0\n")
+    with tempfile.TemporaryDirectory() as d:
+        for name, text in (("results.csv", log_csv), ("state_results.csv", state_csv),
+                           ("product_results.csv", prod_csv)):
+            with open(os.path.join(d, name), "w", encoding="ascii") as f:
+                f.write(text)
+        rep = trials_report(read_csv(os.path.join(d, "results.csv")),
+                            read_csv(os.path.join(d, "state_results.csv")),
+                            read_csv(os.path.join(d, "product_results.csv")))
+        empty = trials_report(read_csv(os.path.join(d, "none.csv")), None, None)
+    text = "\n".join(rep)
+    # nosync: loss in 3 of 4, lost 0/10/50/80 -> median 30
+    check("| nosync | 4 | 3/4 | 0 | 30.0 | 80 | 0/4 | 0/4 | 0/4 | 1/4 |" in text, "nosync row")
+    check("| each | 2 | 0/2 | 0 | 0.0 | 0 | 0/2 | 1/2 | 0/2 | 0/2 |" in text, "each row")
+    check("| batch5 | 2 | 1/2 | 0 | 2.0 | 4 | 1/2 | 0/2 | 1/2 | 0/2 |" in text, "batch5 row")
+    check(text.index("| nosync |") < text.index("| each |") < text.index("| batch5 |"),
+          "trial arm order")
+    check("| atomic | 2 | 1 | 1 | 0 | 0 | 0 | 1 |" in text, "atomic classes")
+    check("| naive | 3 | 1 | 0 | 1 | 1 | 0 | 0 |" in text, "naive classes")
+    check("| recovery_first | 2/3 |" in text, "product recovery_first")
+    check("| old_prefix_ok | 2/3 |" in text, "product old_prefix_ok")
+    check("| service_running | 2/3 |" in text, "product service_running")
+    check("| gap_s min / median / max | 70 / 80.0 / 90 |" in text, "product gaps skip NA")
+    check(empty == ["no results.csv, state_results.csv or product_results.csv found"],
+          "no trial files")
+
+
 def selftest():
     failures = []
 
@@ -166,6 +304,7 @@ def selftest():
             failures.append(what)
 
     selftest_bench(check)
+    selftest_trials(check)
     for f in failures:
         print(f"selftest FAILED: {f}", file=sys.stderr)
     print(f"d_storage analyze.py selftest: {'FAILED' if failures else 'ok'} "
@@ -177,7 +316,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--selftest", action="store_true", help="run on synthetic data and exit")
-    ap.add_argument("cmd", nargs="?", choices=["bench"])
+    ap.add_argument("cmd", nargs="?", choices=["bench", "trials"])
     ap.add_argument("dir", nargs="?")
     ap.add_argument("--interval-s", type=float, default=60.0,
                     help="capture interval for the share-of-interval table (default 60)")
@@ -186,6 +325,8 @@ def main():
         return selftest()
     if not a.cmd or not a.dir:
         ap.error("need a command and a results directory")
+    if a.cmd == "trials":
+        return cmd_trials(a.dir)
     return cmd_bench(a.dir, a.interval_s)
 
 
