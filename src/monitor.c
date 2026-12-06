@@ -32,6 +32,10 @@ static struct daylight_state g_day;
  */
 static struct sensor_health g_cam, g_soil;
 
+/* Fusion: off until main.c says otherwise (see monitor.h). */
+static struct fusion_config g_fusion_cfg = { false };
+static struct fusion_state g_fusion;
+
 static bool g_started;      /* lock taken and recovery done this process */
 static int g_lock_fd = -1;
 static int64_t g_prev_tick; /* 0: no tick yet this monitor_run */
@@ -65,6 +69,11 @@ void monitor_set_hooks(const struct monitor_hooks *h)
 {
     static const struct monitor_hooks real = REAL_HOOKS;
     g_hooks = h ? *h : real;
+}
+
+void monitor_set_fusion(const struct fusion_config *f)
+{
+    g_fusion_cfg = *f;
 }
 
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil)
@@ -315,18 +324,20 @@ static int track(struct monitor_state *m, struct sensor_health *h, const char *n
  * file is logged and ignored, so a typo never stops monitoring.
  */
 static int reload(struct monitor_state *m, struct config *cfg, struct soil_config *soil,
-                  struct daylight_config *day)
+                  struct daylight_config *day, struct fusion_config *fusion)
 {
     struct config c;
     struct soil_config s;
     struct daylight_config d;
+    struct fusion_config f;
     char why[160] = "", text[240], line[LOG_LINE_MAX];
-    if (config_load_settings(CONFIG_PATH, &c, &s, &d, why, sizeof why) != CONFIG_OK) {
+    if (config_load_full(CONFIG_PATH, &c, &s, &d, &f, why, sizeof why) != CONFIG_OK) {
         snprintf(text, sizeof text, "CONFIG reload failed: %s; keeping previous settings", why);
     } else {
         *cfg = c;
         *soil = s;
         *day = d;
+        *fusion = f;
         char opt[FIXED4_STR_LEN], a[8], b[8], win[20] = "off";
         if (d.enabled)
             snprintf(win, sizeof win, "%s-%s", daylight_format_hhmm(d.sunrise_min, a, sizeof a),
@@ -350,6 +361,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
     const struct config *cfg = &cfg_v;
     const struct soil_config *soil_cfg = &soil_v;
     const struct daylight_config *day = &day_v;
+    struct fusion_config fusion_v = g_fusion_cfg;
 
     if (!g_started) {
         enum monitor_result res;
@@ -371,11 +383,12 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
     }
     save_state(m, true, g_hooks.now());  /* running=1 before the first capture */
     g_prev_tick = 0;  /* time spent at the menu is not a clock step */
+    fusion_state_init(&g_fusion);  /* debounce restarts with each run */
 
     for (;;) {
         if (sig_pending())
             break;
-        if (sig_take_reload() && reload(m, &cfg_v, &soil_v, &day_v) != 0)
+        if (sig_take_reload() && reload(m, &cfg_v, &soil_v, &day_v, &fusion_v) != 0)
             return MONITOR_E_IO;
 
         fixed4_t level = 0;
@@ -404,39 +417,44 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
             snprintf(why, sizeof why, "reading out of range or history full");
             rc = CAM_E_IMAGE;
         }
+        bool light_more = false;  /* this line's light verdict is NEEDS MORE LIGHT */
         if (rc == CAM_OK && day->enabled) {
             fixed4_t avg;
             bool have_avg = light_stats_avg(&m->stats, &avg) == 0;
+            light_more = dt.verdict == DAYLIGHT_V_MORE;
             log_format_reading_str(line, sizeof line, now, level, have_avg ? &avg : NULL,
                                    daylight_verdict_str(dt.verdict));
         } else if (rc == CAM_OK) {
             fixed4_t avg = level;
             light_stats_avg(&m->stats, &avg);  /* count >= 1 here */
-            log_format_reading(line, sizeof line, now, level, avg,
-                               light_verdict(avg, cfg->optimal_light, LIGHT_DEADBAND));
+            enum light_verdict lv = light_verdict(avg, cfg->optimal_light, LIGHT_DEADBAND);
+            light_more = lv == VERDICT_MORE;
+            log_format_reading(line, sizeof line, now, level, avg, lv);
         } else {
             log_format_failure(line, sizeof line, now, why);
         }
 
         /* Independent of the camera: either sensor can fail alone. */
         bool soil_ok, soil_aborted;
+        const char *soil_verdict = NULL;
         char swhy[128];
         if (soil_cfg->backend == SOIL_BACKEND_GPIO) {
             soil_state_t soil = SOIL_WET;
             int soil_rc = soil_read(&soil_gpioget_ops, &soil);
             log_append_soil(line, sizeof line, soil_rc, soil);
             soil_ok = soil_rc == SOIL_OK;
+            soil_verdict = soil_verdict_str(soil);
             soil_aborted = soil_rc == SOIL_E_ABORTED;
             snprintf(swhy, sizeof swhy, "%s", soil_strerror(soil_rc));
         } else {
             struct soil_i2c_reading r;
             int soil_rc = g_hooks.soil_i2c(&m->soil_id_checked, soil_cfg->dry_raw,
                                            soil_cfg->wet_raw, &r, swhy, sizeof swhy);
-            if (soil_rc == SOIL_I2C_OK)
-                log_append_soil_i2c(line, sizeof line, NULL, &r,
-                                    soil_i2c_verdict(r.moisture, soil_cfg->optimal,
-                                                     SOIL_I2C_DEADBAND));
-            else
+            if (soil_rc == SOIL_I2C_OK) {
+                soil_verdict = soil_i2c_verdict(r.moisture, soil_cfg->optimal,
+                                                SOIL_I2C_DEADBAND);
+                log_append_soil_i2c(line, sizeof line, NULL, &r, soil_verdict);
+            } else
                 log_append_soil_i2c(line, sizeof line, swhy, NULL, NULL);
             soil_ok = soil_rc == SOIL_I2C_OK;
             soil_aborted = soil_rc == SOIL_I2C_E_ABORTED;
@@ -444,6 +462,31 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         /* Failure lines get no daylight fields; the tick still counted as zero. */
         if (day->enabled && rc == CAM_OK)
             log_append_daylight(line, sizeof line, dt.now, g_day.today_s, day->light_tenths);
+
+        /* Fusion: one decision from both sensors, appended at the very end. */
+        char event[LOG_LINE_MAX] = "";
+        if (fusion_v.enabled) {
+            struct fusion_input in = {
+                .light_ok = rc == CAM_OK,
+                .light = fusion_light_class(level, cfg->optimal_light, day,
+                                            local_clock(now).minutes),
+                .light_needs_more = light_more,
+                .soil = FUSION_SOIL_OK,
+            };
+            in.soil_ok = soil_ok && fusion_soil_class(soil_verdict, &in.soil) == 0;
+            bool changed;
+            enum plant_status was;
+            enum plant_status ps = fusion_step(&g_fusion, &in, &changed, &was);
+            log_append_plant(line, sizeof line, plant_status_str(ps));
+            if (changed) {
+                char text[96];
+                snprintf(text, sizeof text, "EVENT plant=%s was=%s", plant_status_str(ps),
+                         plant_status_str(was));
+                log_format_note(event, sizeof event, now, text);
+            }
+        } else {
+            fusion_state_init(&g_fusion);  /* switched back on later: no stale EVENT */
+        }
         if (dt.summary) {
             char sum[LOG_LINE_MAX];
             log_format_day_summary(sum, sizeof sum, now, dt.summary_s, day->light_tenths,
@@ -452,6 +495,8 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
                 return MONITOR_E_IO;
         }
         if (emit(m, line) != 0)
+            return MONITOR_E_IO;
+        if (event[0] != '\0' && emit(m, event) != 0)
             return MONITOR_E_IO;
 
         /* Our own Ctrl-C/SIGTERM is not a sensor fault. */

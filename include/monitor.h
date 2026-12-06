@@ -46,6 +46,14 @@ struct monitor_hooks {
 /* NULL restores the real hardware hooks. */
 void monitor_set_hooks(const struct monitor_hooks *h);
 
+/*
+ * Sensor fusion settings (plant=, EVENT plant=). Until this is called the
+ * loop runs with fusion off, so callers that predate fusion see exactly
+ * the old lines. main.c passes plantsense.conf's value (default on); a
+ * SIGHUP reload replaces it for the rest of that monitor_run.
+ */
+void monitor_set_fusion(const struct fusion_config *f);
+
 /* Current camera / soil health (either pointer may be NULL). */
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil);
 

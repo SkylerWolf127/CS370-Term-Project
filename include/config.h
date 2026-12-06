@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "daylight.h"
+#include "fusion.h"
 #include "light.h"
 
 #define CONFIG_PATH "plantsense.conf"
@@ -56,6 +57,8 @@ int config_parse_backend(const char *s, enum soil_backend *out);
 
 /*
  * THE loader and saver for production: every setting, every struct.
+ * Any struct pointer may be NULL: that part is still validated, then
+ * discarded on load, and not written on save.
  *
  * Missing file or key -> defaults and CONFIG_OK. On any error nothing is
  * touched and `why` says which line was bad.
@@ -70,7 +73,12 @@ int config_parse_backend(const char *s, enum soil_backend *out);
  *   sunrise=07:00             (HH:MM local; both or neither; sunset > sunrise.
  *   sunset=17:30               Neither -> day/night mode off)
  *   light_hours=6.0           (0.1-24.0, one decimal)
+ *   fusion=on                 (on | off. off: log lines exactly as before fusion)
  */
+int config_load_full(const char *path, struct config *cfg, struct soil_config *soil,
+                     struct daylight_config *day, struct fusion_config *fusion,
+                     char *why, size_t why_len);
+/* config_load_full without the fusion struct (fusion= is still validated). */
 int config_load_settings(const char *path, struct config *cfg, struct soil_config *soil,
                          struct daylight_config *day, char *why, size_t why_len);
 
@@ -80,6 +88,11 @@ int config_load_settings(const char *path, struct config *cfg, struct soil_confi
  * (wet <= dry) or an invalid sunrise/sunset pair is left out entirely, so
  * the next load uses the defaults for it.
  */
+int config_save_full(const char *path, const struct config *cfg,
+                     const struct soil_config *soil, const struct daylight_config *day,
+                     const struct fusion_config *fusion);
+/* config_save_full without fusion=: production must use config_save_full,
+ * or a fusion=off line would be erased. */
 int config_save_settings(const char *path, const struct config *cfg,
                          const struct soil_config *soil, const struct daylight_config *day);
 

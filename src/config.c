@@ -94,13 +94,17 @@ static char *trim(char *s)
     return s;
 }
 
-int config_load_settings(const char *path, struct config *cfg, struct soil_config *soil,
-                         struct daylight_config *day, char *why, size_t why_len)
+int config_load_full(const char *path, struct config *cfg, struct soil_config *soil,
+                     struct daylight_config *day, struct fusion_config *fusion,
+                     char *why, size_t why_len)
 {
     FILE *f = fopen(path, "r");
     if (!f) {
         if (errno == ENOENT) {
-            config_defaults(cfg);
+            if (cfg)
+                config_defaults(cfg);
+            if (fusion)
+                fusion_config_defaults(fusion);
             if (soil)
                 config_soil_defaults(soil);
             if (day)
@@ -114,9 +118,11 @@ int config_load_settings(const char *path, struct config *cfg, struct soil_confi
     struct config tmp;
     struct soil_config stmp;
     struct daylight_config dtmp;
+    struct fusion_config ftmp;
     config_defaults(&tmp);
     config_soil_defaults(&stmp);
     daylight_defaults(&dtmp);
+    fusion_config_defaults(&ftmp);
     bool have_rise = false, have_set = false;
     char line[256];
     int lineno = 0;
@@ -159,6 +165,8 @@ int config_load_settings(const char *path, struct config *cfg, struct soil_confi
             ok = (have_set = daylight_parse_hhmm(val, &dtmp.sunset_min) == 0);
         else if (strcmp(key, "light_hours") == 0)
             ok = daylight_parse_hours(val, &dtmp.light_tenths) == 0;
+        else if (strcmp(key, "fusion") == 0)
+            ok = fusion_parse_onoff(val, &ftmp.enabled) == 0;
         else {
             snprintf(why, why_len, "line %d: unknown key '%s'", lineno, key);
             rc = CONFIG_E_MALFORMED;
@@ -190,13 +198,22 @@ int config_load_settings(const char *path, struct config *cfg, struct soil_confi
     }
     fclose(f);
     if (rc == CONFIG_OK) {
-        *cfg = tmp;
+        if (cfg)
+            *cfg = tmp;
+        if (fusion)
+            *fusion = ftmp;
         if (soil)
             *soil = stmp;
         if (day)
             *day = dtmp;
     }
     return rc;
+}
+
+int config_load_settings(const char *path, struct config *cfg, struct soil_config *soil,
+                         struct daylight_config *day, char *why, size_t why_len)
+{
+    return config_load_full(path, cfg, soil, day, NULL, why, why_len);
 }
 
 int config_load_all(const char *path, struct config *cfg, struct soil_config *soil,
@@ -229,8 +246,9 @@ static void put(char *buf, size_t len, size_t *used, int *bad, const char *fmt, 
  * Atomic via durable_replace (temp file, fsync, rename, fsync dir), so a
  * power cut mid-save leaves either the old or the new complete file.
  */
-int config_save_settings(const char *path, const struct config *cfg,
-                         const struct soil_config *soil, const struct daylight_config *day)
+int config_save_full(const char *path, const struct config *cfg,
+                     const struct soil_config *soil, const struct daylight_config *day,
+                     const struct fusion_config *fusion)
 {
     char out[1024];
     size_t used = 0;
@@ -263,9 +281,17 @@ int config_save_settings(const char *path, const struct config *cfg,
                 daylight_format_hhmm(day->sunrise_min, a, sizeof a),
                 daylight_format_hhmm(day->sunset_min, b, sizeof b));
     }
+    if (fusion)
+        put(out, sizeof out, &used, &bad, "fusion=%s\n", fusion->enabled ? "on" : "off");
     if (bad || durable_replace(path, out, used) != 0)
         return CONFIG_E_IO;
     return CONFIG_OK;
+}
+
+int config_save_settings(const char *path, const struct config *cfg,
+                         const struct soil_config *soil, const struct daylight_config *day)
+{
+    return config_save_full(path, cfg, soil, day, NULL);
 }
 
 int config_save_all(const char *path, const struct config *cfg,

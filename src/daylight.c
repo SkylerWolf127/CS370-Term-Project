@@ -80,6 +80,11 @@ int32_t daylight_seconds_to_tenths(int64_t s)
     return s <= 0 ? 0 : (int32_t)(s / SECONDS_PER_TENTH_HOUR);
 }
 
+bool daylight_is_bright(fixed4_t level, fixed4_t optimal)
+{
+    return level >= optimal - LIGHT_BAND;
+}
+
 bool is_daytime(int now_minutes, int sunrise, int sunset)
 {
     return now_minutes >= sunrise && now_minutes < sunset;
@@ -179,7 +184,7 @@ int daylight_step(struct daylight_state *st, const struct daylight_config *cfg,
     }
     if (!captured) {
         out->now = DAYLIGHT_FAILED;  /* a missed tick counts as zero light */
-    } else if (level >= optimal - LIGHT_BAND) {
+    } else if (daylight_is_bright(level, optimal)) {
         out->now = DAYLIGHT_BRIGHT;
         st->today_s += interval_s;
     } else {

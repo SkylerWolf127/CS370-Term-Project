@@ -81,8 +81,10 @@ int main(int argc, char **argv)
     struct config cfg;
     struct soil_config soil;
     struct daylight_config day;
+    struct fusion_config fusion;
     char why[160] = "";
-    if (config_load_settings(CONFIG_PATH, &cfg, &soil, &day, why, sizeof why) != CONFIG_OK) {
+    if (config_load_full(CONFIG_PATH, &cfg, &soil, &day, &fusion, why, sizeof why)
+        != CONFIG_OK) {
         fprintf(stderr, "plantsense: %s: %s\n"
                         "Fix the file or delete it to use defaults.\n",
                 CONFIG_PATH, why);
@@ -91,6 +93,7 @@ int main(int argc, char **argv)
 
     struct monitor_state mon;
     monitor_init(&mon);
+    monitor_set_fusion(&fusion);
     int code = headless ? run_headless(&cfg, &soil, &day, &mon)
                         : menu_run(&cfg, &soil, &day, &mon);
     if (monitor_close(&mon) != 0) {

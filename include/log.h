@@ -53,6 +53,9 @@ void log_append_soil(char *buf, size_t len, int soil_rc, soil_state_t state);
 void log_append_soil_i2c(char *buf, size_t len, const char *err,
                          const struct soil_i2c_reading *r, const char *verdict);
 
+/* Fusion on: append " plant=<STATUS>" to the finished tick line. */
+void log_append_plant(char *buf, size_t len, const char *status);
+
 /* "... EVENT sensor=soil state=LOST ticks=3 reason=<reason>" */
 void log_format_event_lost(char *buf, size_t len, time_t when, const char *sensor,
                            int ticks, const char *reason);

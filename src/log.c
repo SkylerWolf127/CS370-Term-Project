@@ -97,6 +97,13 @@ void log_append_daylight(char *buf, size_t len, enum daylight_now now,
              daylight_format_tenths(goal_tenths, g, sizeof g));
 }
 
+void log_append_plant(char *buf, size_t len, const char *status)
+{
+    size_t used = strnlen(buf, len);
+    if (used < len)
+        snprintf(buf + used, len - used, " plant=%s", status);
+}
+
 void log_format_day_summary(char *buf, size_t len, time_t when, int64_t total_s,
                             int32_t goal_tenths, bool met)
 {

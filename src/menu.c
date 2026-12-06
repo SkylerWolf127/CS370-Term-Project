@@ -153,7 +153,13 @@ static bool other_monitor_running(void)
 static void save(const struct config *cfg, const struct soil_config *soil,
                  const struct daylight_config *day)
 {
-    if (config_save_settings(CONFIG_PATH, cfg, soil, day) != CONFIG_OK) {
+    /* fusion= is set in the file only, never in the menu: keep what is on
+     * disk now (a hand edit since start-up included), default if unreadable. */
+    struct fusion_config fusion;
+    char fwhy[160];
+    fusion_config_defaults(&fusion);
+    config_load_full(CONFIG_PATH, NULL, NULL, NULL, &fusion, fwhy, sizeof fwhy);
+    if (config_save_full(CONFIG_PATH, cfg, soil, day, &fusion) != CONFIG_OK) {
         fprintf(stderr, "ERROR: could not save %s; setting kept for this run only.\n",
                 CONFIG_PATH);
         return;
