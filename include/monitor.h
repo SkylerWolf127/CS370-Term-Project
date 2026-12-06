@@ -10,6 +10,7 @@
 #include "health.h"
 #include "light.h"
 #include "log.h"
+#include "soil.h"
 #include "soil_i2c.h"
 
 /* Lives for the whole run: one session log, one running average. */
@@ -63,6 +64,23 @@ void monitor_attach_dry_model(bool attach);
 /* Attach the hourly "EVENT drying=FAST" check (explain.h). Needs the drying
  * model attached too. Off until called; only main.c attaches it. */
 void monitor_attach_explain(bool attach);
+
+/*
+ * Mechanism E hub (src/hub.c). On: the first monitor_run neither takes
+ * state/plantsense.lock (the supervisor holds it) nor removes stale temp
+ * images (the camera worker does, under state/hw.lock). Everything else,
+ * every line and the state file, is unchanged. Off until called.
+ */
+void monitor_set_hub_mode(bool on);
+
+/* The GPIO soil backend's read, soil_read()-shaped. NULL restores the real
+ * soil_read(&soil_gpioget_ops, ...); the hub swaps in its reading cache. */
+typedef int (*monitor_soil_gpio_fn)(soil_state_t *out);
+void monitor_set_soil_gpio(monitor_soil_gpio_fn fn);
+
+/* "<timestamp> <text>" into the session log (and stdout), like the loop's
+ * own EVENT lines. -1 if the log is not open yet or the write failed. */
+int monitor_note(struct monitor_state *m, const char *text);
 
 /* Current camera / soil health (either pointer may be NULL). */
 void monitor_health(struct sensor_health *camera, struct sensor_health *soil);

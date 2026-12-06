@@ -14,8 +14,13 @@
 # Exit behavior:
 #   - A clean stop (SIGTERM) exits 0 and is NOT restarted.
 #   - A crash, SIGKILL, or any other nonzero exit IS restarted after 5 s.
-#   - Exit codes 2 (bad config), 7 (bad arguments) and 8 (already running),
-#     from include/exit_codes.h, are NOT restarted: a restart can't fix them.
+#   - Exit codes 2 (bad config), 7 (bad arguments), 8 (already running) and
+#     9 (socket path too long), from include/exit_codes.h, are NOT
+#     restarted: a restart can't fix them.
+#
+# process_model=multi (the default): ExecStart is the supervisor, which runs
+# the hub and one worker per sensor as its children and restarts them
+# itself (src/supervisor.c). systemd only restarts the supervisor.
 #
 # No After=time-sync.target: a user manager can't order against system
 # units. Instead plantsense itself waits up to CLOCK_WAIT_MAX_S (120 s) at
@@ -40,12 +45,17 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 # Brief pause so a hard failure doesn't spin the CPU.
 RestartSec=5
-# Kill every process in the unit's cgroup (rpicam-still, gpioget) on stop: no leftovers.
-KillMode=control-group
-# SIGTERM aborts an in-flight capture promptly; 20 s covers the 15 s camera timeout.
+# SIGTERM to the main process only, so the supervisor can stop its children in
+# order (workers, then the hub: 6 s + 8 s at most). Anything still alive at
+# TimeoutStopSec (rpicam-still, gpioget, a stuck child) is then SIGKILLed with
+# the whole cgroup: no leftovers. inproc: SIGTERM aborts the capture itself.
+KillMode=mixed
+# SIGTERM aborts an in-flight capture promptly; 20 s covers the 15 s camera
+# timeout (inproc) and the supervisor's 14 s worst-case ordered stop (multi).
 TimeoutStopSec=20
-# Config invalid (2), usage (7), already running (8): restarting cannot fix these.
-RestartPreventExitStatus=2 7 8
+# Config invalid (2), usage (7), already running (8), socket path too long (9):
+# restarting cannot fix these.
+RestartPreventExitStatus=2 7 8 9
 
 [Install]
 # Start with the user's manager, which lingering starts at boot.

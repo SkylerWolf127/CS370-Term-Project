@@ -94,9 +94,32 @@ static char *trim(char *s)
     return s;
 }
 
-int config_load_full(const char *path, struct config *cfg, struct soil_config *soil,
+void config_process_defaults(struct process_config *p)
+{
+    p->model = PROCESS_MULTI;
+}
+
+int config_parse_process_model(const char *s, enum process_model *out)
+{
+    if (!s || !out)
+        return -1;
+    while (isspace((unsigned char)*s))
+        s++;
+    size_t n = strlen(s);
+    while (n > 0 && isspace((unsigned char)s[n - 1]))
+        n--;
+    if (n == 5 && strncmp(s, "multi", 5) == 0)
+        *out = PROCESS_MULTI;
+    else if (n == 6 && strncmp(s, "inproc", 6) == 0)
+        *out = PROCESS_INPROC;
+    else
+        return -1;
+    return 0;
+}
+
+static int load_impl(const char *path, struct config *cfg, struct soil_config *soil,
                      struct daylight_config *day, struct fusion_config *fusion,
-                     char *why, size_t why_len)
+                     struct process_config *proc, char *why, size_t why_len)
 {
     FILE *f = fopen(path, "r");
     if (!f) {
@@ -109,6 +132,8 @@ int config_load_full(const char *path, struct config *cfg, struct soil_config *s
                 config_soil_defaults(soil);
             if (day)
                 daylight_defaults(day);
+            if (proc)
+                config_process_defaults(proc);
             return CONFIG_OK;
         }
         snprintf(why, why_len, "cannot open: %s", strerror(errno));
@@ -119,6 +144,8 @@ int config_load_full(const char *path, struct config *cfg, struct soil_config *s
     struct soil_config stmp;
     struct daylight_config dtmp;
     struct fusion_config ftmp;
+    struct process_config ptmp;
+    config_process_defaults(&ptmp);
     config_defaults(&tmp);
     config_soil_defaults(&stmp);
     daylight_defaults(&dtmp);
@@ -167,6 +194,8 @@ int config_load_full(const char *path, struct config *cfg, struct soil_config *s
             ok = daylight_parse_hours(val, &dtmp.light_tenths) == 0;
         else if (strcmp(key, "fusion") == 0)
             ok = fusion_parse_onoff(val, &ftmp.enabled) == 0;
+        else if (strcmp(key, "process_model") == 0)
+            ok = config_parse_process_model(val, &ptmp.model) == 0;
         else {
             snprintf(why, why_len, "line %d: unknown key '%s'", lineno, key);
             rc = CONFIG_E_MALFORMED;
@@ -206,8 +235,23 @@ int config_load_full(const char *path, struct config *cfg, struct soil_config *s
             *soil = stmp;
         if (day)
             *day = dtmp;
+        if (proc)
+            *proc = ptmp;
     }
     return rc;
+}
+
+int config_load_full(const char *path, struct config *cfg, struct soil_config *soil,
+                     struct daylight_config *day, struct fusion_config *fusion,
+                     char *why, size_t why_len)
+{
+    return load_impl(path, cfg, soil, day, fusion, NULL, why, why_len);
+}
+
+int config_load_process(const char *path, struct process_config *proc,
+                        char *why, size_t why_len)
+{
+    return load_impl(path, NULL, NULL, NULL, NULL, proc, why, why_len);
 }
 
 int config_load_settings(const char *path, struct config *cfg, struct soil_config *soil,
@@ -246,9 +290,9 @@ static void put(char *buf, size_t len, size_t *used, int *bad, const char *fmt, 
  * Atomic via durable_replace (temp file, fsync, rename, fsync dir), so a
  * power cut mid-save leaves either the old or the new complete file.
  */
-int config_save_full(const char *path, const struct config *cfg,
+static int save_impl(const char *path, const struct config *cfg,
                      const struct soil_config *soil, const struct daylight_config *day,
-                     const struct fusion_config *fusion)
+                     const struct fusion_config *fusion, const struct process_config *proc)
 {
     char out[1024];
     size_t used = 0;
@@ -283,9 +327,28 @@ int config_save_full(const char *path, const struct config *cfg,
     }
     if (fusion)
         put(out, sizeof out, &used, &bad, "fusion=%s\n", fusion->enabled ? "on" : "off");
+    if (proc)
+        put(out, sizeof out, &used, &bad, "process_model=%s\n",
+            proc->model == PROCESS_INPROC ? "inproc" : "multi");
     if (bad || durable_replace(path, out, used) != 0)
         return CONFIG_E_IO;
     return CONFIG_OK;
+}
+
+int config_save_full(const char *path, const struct config *cfg,
+                     const struct soil_config *soil, const struct daylight_config *day,
+                     const struct fusion_config *fusion)
+{
+    return save_impl(path, cfg, soil, day, fusion, NULL);
+}
+
+int config_save_with_process(const char *path, const struct config *cfg,
+                             const struct soil_config *soil,
+                             const struct daylight_config *day,
+                             const struct fusion_config *fusion,
+                             const struct process_config *proc)
+{
+    return save_impl(path, cfg, soil, day, fusion, proc);
 }
 
 int config_save_settings(const char *path, const struct config *cfg,

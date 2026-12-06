@@ -117,7 +117,11 @@ Expected:
 - If the kill landed mid-capture, there is also a line
   `<ts> CLEANUP removed 1 stale temp image(s) from /tmp`.
 - `pgrep rpicam-still` shows nothing left over from the killed run:
-  PDEATHSIG plus `KillMode=control-group` clean it up.
+  PDEATHSIG plus the unit's final cgroup SIGKILL clean it up. With
+  `process_model=multi` (the default) the kill hits the supervisor and
+  PDEATHSIG takes the hub and both workers with it; the CLEANUP note then
+  appears in the journal (from ps-camera), not in the session log. See
+  `scripts/mechanism-e.md` for killing single children.
 
 Compare with a clean stop: open `./build/plantsense` and choose 0 (or
 press Ctrl-C at the menu). That exits 0, is not restarted, leaves

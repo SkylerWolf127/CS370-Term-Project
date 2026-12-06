@@ -294,6 +294,7 @@ make clean
 |---|---|
 | `build/plantsense` | Menu (the control panel described above) |
 | `build/plantsense --monitor` | Headless monitor. This is what the service runs; you don't normally run it yourself. SIGTERM/SIGINT → clean exit 0; SIGHUP → reload `plantsense.conf` |
+| `build/plantsense --monitor --process-model=inproc` | The same, as one process (the pre-mechanism-E loop). `multi`, the default, runs a supervisor, a hub and one worker per sensor: see `scripts/mechanism-e.md` |
 
 ## Exit codes (`include/exit_codes.h`)
 | Code | Meaning |
@@ -305,8 +306,9 @@ make clean
 | 5, 6 | Reserved for soil/I2C errors (these are logged per reading, never fatal) |
 | 7 | Unknown command-line arguments |
 | 8 | Another plantsense monitor is already running |
+| 9 | `<repo>/state/hub.sock` is too long for a Unix socket (107 bytes): move the repo to a shorter path |
 
-The service is never restarted after 2, 7 or 8, since a restart cannot fix them. It is
+The service is never restarted after 2, 7, 8 or 9, since a restart cannot fix them. It is
 restarted after a crash or any other failure.
 
 ---
@@ -321,6 +323,8 @@ All relative to the repo folder.
 | `logs/session_*.txt` | One log per monitor start, one line per reading plus events |
 | `state/state.txt` | Durable run state (running flag, last reading time, today's light, sensor health) |
 | `state/plantsense.lock` | Single-instance lock. Safe to leave alone; the lock is released whenever the process exits |
+| `state/hub.sock`, `state/hw.lock` | Mechanism E: the hub's datagram socket, and per-sensor locks so the menu and the monitor never read a sensor at the same time |
+| `state/supervisor.txt`, `logs/supervisor.log` | Mechanism E: each child's pid, restarts and last exit; the supervisor's own log (`scripts/mechanism-e.md`) |
 | `/tmp/plantsense_XXXXXX` | Camera temp image, deleted after every capture (stale ones are removed at start) |
 
 ## `plantsense.conf` keys
@@ -334,6 +338,7 @@ All relative to the repo folder.
 | `sunrise` / `sunset` | unset (day/night mode off) | `HH:MM` local, both or neither, sunset later than sunrise |
 | `light_hours` | 6.0 | 0.1 – 24.0 |
 | `fusion` | `on` | `on` or `off`. File only, no menu item. `off`: log lines exactly as before fusion existed |
+| `process_model` | `multi` | `multi` or `inproc`. File only. Applies at the next start, not on reload |
 
 If you edit the file by hand while monitoring, apply it with
 `systemctl --user reload plantsense`. A bad file is reported in the log
@@ -430,10 +435,18 @@ bright and dim light, `eta=` should change from `learning` to a time.
   A 1-bit sensor has no percentage to set an optimum for.
 - **The GPIO backend needs libgpiod v2** (`gpioget --numeric -c ...`). With libgpiod
   1.x (e.g. Bookworm) every soil reading fails with `gpioget failed`.
-- **Calibrating while monitoring** (items 7, `2 → c`, `3 → c`) uses the camera or the
-  sensor at the same moment as the monitor. One of the monitor's readings may fail with an
-  error line. It recovers on the next reading, and it takes 3 failures in a row to log
-  `LOST`.
+- **Untested on real hardware: mechanism E** (supervisor, hub, workers, `hw.lock`).
+  Verified only with unit tests, fake hardware and a desktop smoke run. The Pi
+  procedure is in `scripts/mechanism-e.md`.
+- **Calibrating while monitoring with `process_model=inproc`** (items 7, `2 → c`,
+  `3 → c`) uses the camera or the sensor at the same moment as the monitor. One of the
+  monitor's readings may fail with an error line. It recovers on the next reading, and it
+  takes 3 failures in a row to log `LOST`. With `multi` (the default) the panel and the
+  workers take turns through `state/hw.lock` instead.
+- **Mechanism E cuts error reasons to 63 characters**, so the I2C permission hint
+  reads `... (add the user to the` in `multi` mode.
+- **A hung sensor worker is not restarted**: it shows as `LOST` but has not died, and
+  only a death makes the supervisor restart a child.
 - **The exact soil error text varies with the fault.** An unplugged sensor usually
   logs `no device at 0x36`, but a half-connected one can log `i2c I/O error` or
   `short read`.

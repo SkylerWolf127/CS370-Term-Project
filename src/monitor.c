@@ -46,6 +46,13 @@ static bool g_dry_attached;
 static struct explain_state g_explain;
 static bool g_explain_attached;
 
+/* Hub mode (mechanism E): the supervisor holds the instance lock and the
+ * camera worker owns temp-image cleanup. Off: exactly the old loop. */
+static bool g_hub_mode;
+
+static int default_soil_gpio(soil_state_t *out) { return soil_read(&soil_gpioget_ops, out); }
+static monitor_soil_gpio_fn g_soil_gpio = default_soil_gpio;
+
 static bool g_started;      /* lock taken and recovery done this process */
 static int g_lock_fd = -1;
 static int64_t g_prev_tick; /* 0: no tick yet this monitor_run */
@@ -84,6 +91,16 @@ void monitor_set_hooks(const struct monitor_hooks *h)
 void monitor_set_fusion(const struct fusion_config *f)
 {
     g_fusion_cfg = *f;
+}
+
+void monitor_set_hub_mode(bool on)
+{
+    g_hub_mode = on;
+}
+
+void monitor_set_soil_gpio(monitor_soil_gpio_fn fn)
+{
+    g_soil_gpio = fn ? fn : default_soil_gpio;
 }
 
 void monitor_attach_dry_model(bool attach)
@@ -216,7 +233,7 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
         *res = MONITOR_E_IO;
         return -1;
     }
-    int lr = state_lock(LOCK_PATH, &g_lock_fd);
+    int lr = g_hub_mode ? 0 : state_lock(LOCK_PATH, &g_lock_fd);
     if (lr == 1) {
         fprintf(stderr, "plantsense is already running\n");
         *res = MONITOR_E_LOCKED;
@@ -228,7 +245,7 @@ static int startup(struct monitor_state *m, const struct daylight_config *day,
         return -1;
     }
     /* Safe only now: with the lock held, no other instance owns those files. */
-    int stale = camera_cleanup_stale(g_hooks.tmp_dir);
+    int stale = g_hub_mode ? 0 : camera_cleanup_stale(g_hooks.tmp_dir);
 
     struct run_state prev;
     char why[160] = "";
@@ -332,6 +349,15 @@ io:
     return -1;
 }
 
+int monitor_note(struct monitor_state *m, const char *text)
+{
+    if (!m->log_open)
+        return -1;
+    char line[LOG_LINE_MAX];
+    log_format_note(line, sizeof line, g_hooks.now(), text);
+    return emit(m, line);
+}
+
 /* Feed one tick into a sensor's health; emit its event line, if any. */
 static int track(struct monitor_state *m, struct sensor_health *h, const char *name,
                  bool ok, time_t now, const char *reason)
@@ -416,6 +442,8 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
     save_state(m, true, g_hooks.now());  /* running=1 before the first capture */
     g_prev_tick = 0;  /* time spent at the menu is not a clock step */
     fusion_state_init(&g_fusion);  /* debounce restarts with each run */
+    if (g_hub_mode)  /* the hub waits for its first tick here, where a stop exits cleanly */
+        g_hooks.sleep_s(0);
 
     for (;;) {
         if (sig_pending())
@@ -473,7 +501,7 @@ enum monitor_result monitor_run(struct monitor_state *m, const struct config *cf
         char swhy[128];
         if (soil_cfg->backend == SOIL_BACKEND_GPIO) {
             soil_state_t soil = SOIL_WET;
-            int soil_rc = soil_read(&soil_gpioget_ops, &soil);
+            int soil_rc = g_soil_gpio(&soil);
             log_append_soil(line, sizeof line, soil_rc, soil);
             soil_ok = soil_rc == SOIL_OK;
             soil_verdict = soil_verdict_str(soil);
