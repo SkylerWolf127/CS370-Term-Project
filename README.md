@@ -322,6 +322,7 @@ make clean
 | `build/plantsense --monitor --process-model=inproc` | The same, as one process (the pre-mechanism-E loop). `multi`, the default, runs a supervisor, a hub and one worker per sensor: see `scripts/mechanism-e.md` |
 | `build/plantsense --hub`, `--worker camera\|soil` | Internal: started only by the supervisor (`--incarnation N` required). `--hub` exits 7 if no supervisor holds the lock. Not shown in the usage text |
 | `build/plantsense --monitor --metrics` | Either model, plus timing rows (CLOCK_MONOTONIC ns) in `logs/metrics_<YYYYMMDD_HHMMSS>.csv` for the experiments in `experiments/README.md`. Command line only; the session log is unchanged |
+| `build/plantsense --monitor --heartbeat-s N` | Either model, with the soak heartbeat every N s instead of 1800 (N >= 1), to rehearse a soak in minutes. Command line only, not in the usage text: see "48-hour soak" below |
 
 ## Exit codes (`include/exit_codes.h`)
 | Code | Meaning |
@@ -450,6 +451,46 @@ Results land in `experiments/results/<exp>/<timestamp>/summary.md`, which is not
 committed. E1 delays the camera through `scripts/fault/fake-bin/rpicam-still`: while
 `/tmp/plantsense_camera_delay` exists, it sleeps that many seconds before running the
 real tool.
+
+## 48-hour soak: heartbeat and `soak/verify_soak.py` (M4)
+The headless monitor writes a `HEARTBEAT` line at start, every 30 minutes, and at a clean
+stop. Both process models do this, and the supervisor writes its own heartbeat to
+`logs/supervisor.log`. The menu never writes heartbeats. Each line records the process's
+pid, its monotonic uptime, its memory use (`rss_kb`/`hwm_kb` from `/proc/self/status`) and
+running event counts. In multi mode it also shows each worker's pid and memory:
+```
+2026-12-06T10:00:00 HEARTBEAT seq=3 reason=periodic pid=4242 uptime=5400s starts=2 rss_kb=2480 hwm_kb=2610 camera(pid=4250 rss_kb=3120 age=12s) soil(pid=4251 rss_kb=1480 age=12s) ticks=541 light_err=3 ... events=34 log_write_err=0 rss_read_err=0
+```
+- Heartbeats are driven by a timer, not by readings, so they keep coming when both sensors
+  fail.
+- A worker that hasn't reported in 3 minutes prints `pid=NA rss_kb=NA age=NA`.
+- The counts are saved as `cnt_*` keys in `state/state.txt`, so totals carry across
+  restarts and crashes. A crash loses at most the last tick's events. `starts` is the
+  number of process starts.
+
+Rehearse on the Pi, then run the real soak:
+```sh
+systemctl --user stop plantsense
+./build/plantsense --monitor --heartbeat-s 5      # ~1 minute, then Ctrl-C
+python3 -I soak/verify_soak.py logs --hours 0.01 --max-gap-s 15
+mv logs logs.rehearsal                            # rehearsal heartbeats would show as a huge gap
+systemctl --user start plantsense                 # wait 48 h
+python3 -I soak/verify_soak.py logs               # --hours 48 --max-gap-s 3600 by default
+python3 -I soak/verify_soak.py --selftest         # check the verifier itself
+```
+The verifier prints PASS or FAIL for four checks:
+1. The session heartbeats span at least 48 h.
+2. No gap between session heartbeats is longer than an hour. A longer gap is EXPLAINED
+   if a `RECOVERY` line falls inside it (the process died and came back); otherwise it
+   is UNEXPLAINED, and any UNEXPLAINED gap fails the run.
+3. The same checks for the supervisor (SKIP for an in-process soak).
+4. Every heartbeat has a numeric `rss_kb`.
+
+It also reports, without pass/fail: RSS per process (first, last, max, and the slope in
+kB/hour, computed per pid), the final counter totals, `starts`, and the number of
+`RECOVERY` lines. The exit status is 0 if every check passed, 1 if any failed, and 2 for
+a usage error. The counters include any rehearsal runs. To start the soak from zero,
+delete the `cnt_` lines from `state/state.txt` while the service is stopped.
 
 ## Day/night light goal (opt-in)
 - Menu 8 sets `sunrise`/`sunset`; a blank line turns the mode off. Menu 9 sets `light_hours`.
