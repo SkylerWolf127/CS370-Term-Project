@@ -34,6 +34,9 @@ you control it from a text menu.
 | M4 | Every log line is `fsync`ed; config and state files are replaced atomically, so a power cut never leaves half a file |
 | M4 | Clock sanity: waits for a stale clock at start, logs `EVENT clock=BEHIND` / `EVENT clock=STEPPED` |
 | M4 | Live log view, live settings reload, single-instance lock, fault-injection tooling (`scripts/fault/`) |
+| M4 | Sensor fusion (spec 3.1): a `plant=` status decided from soil **and** light together (`STRESSED`, `ROT RISK`, ...) |
+| M4 | Drying model: learns how fast the pot dries in bright vs other light, predicts time until it needs water (`eta=`), detects watering |
+| M4 | `EVENT drying=FAST` when an hour dries much faster than that light normally explains |
 
 ---
 
@@ -231,13 +234,44 @@ immediately**. No restart is needed, and the current log file and averages carry
 | Check on it without the menu | `systemctl --user status plantsense` · `journalctl --user -u plantsense -f` |
 | Read old logs | `logs/session_YYYYMMDD_HHMMSS.txt`, one file per monitor start |
 
-### 10. Uninstall
+### 10. Update to a newer version
+Run these as your normal user, in the repo folder:
+```sh
+cd ~/CS370-Term-Project
+systemctl --user stop plantsense        # or: ./build/plantsense, then item 0
+git fetch
+git checkout <branch>                   # e.g. m4-sensor-fusion; skip to stay on yours
+git pull
+make clean && make && make test         # every line should say "0 failures"
+deploy/install.sh                       # refreshes the unit file; safe to re-run
+./build/plantsense                      # starts monitoring again
+```
+`plantsense.conf`, `logs/` and `state/` carry over. A `state/state.txt` from an older
+version loads fine; the drying model just starts learning from zero (`eta=learning` for
+the first hour of each light type).
+
+**Going back to an older version:** first delete any `fusion=` line from
+`plantsense.conf`, because versions before sensor fusion reject unknown keys and would
+exit with code 2. The newer `dry_` keys in `state/state.txt` are ignored by older
+versions, so no change is needed there. Then `git checkout <older commit>`,
+`make clean && make`, and `./build/plantsense`.
+
+### 11. Uninstall
+Stop and remove the background service, but keep the program and your data:
 ```sh
 deploy/uninstall.sh                     # stops and removes the user unit
 sudo loginctl disable-linger "$USER"    # optional
 ```
 Logs, state and settings are left in place. Without the unit installed,
 `./build/plantsense` falls back to monitoring inside its own window (item 5).
+
+Remove everything, including all logs and settings (copy `logs/` somewhere first if you
+want to keep them):
+```sh
+cd ~/CS370-Term-Project && deploy/uninstall.sh
+sudo loginctl disable-linger "$USER"    # optional
+cd ~ && rm -rf ~/CS370-Term-Project
+```
 
 ---
 
@@ -299,6 +333,7 @@ All relative to the repo folder.
 | `soil_optimal` | 50.0000 | 0 – 100 |
 | `sunrise` / `sunset` | unset (day/night mode off) | `HH:MM` local, both or neither, sunset later than sunrise |
 | `light_hours` | 6.0 | 0.1 – 24.0 |
+| `fusion` | `on` | `on` or `off`. File only, no menu item. `off`: log lines exactly as before fusion existed |
 
 If you edit the file by hand while monitoring, apply it with
 `systemctl --user reload plantsense`. A bad file is reported in the log
@@ -314,6 +349,14 @@ If you edit the file by hand while monitoring, apply it with
 2026-12-02T17:00:00 CONFIG reloaded interval=60 optimal=50.0000 soil_backend=i2c day=07:00-17:30
 2026-12-02T17:31:00 DAY SUMMARY light=4.1h/6.0h NEEDS MORE LIGHT
 ```
+With `fusion=on` (the default) every reading line gets fused fields at the end, and
+there are three more kinds of event:
+```
+2026-12-02T13:02:00 level=60.0000 avg=58.1000 LIGHT OK soil=41.2000 raw=890 temp=22.0 NEEDS WATER now=BRIGHT light_today=2.0h/6.0h plant=STRESSED eta=now dry_bright=1.9000%/h dry_other=0.4000%/h
+2026-12-02T13:02:00 EVENT plant=STRESSED was=NEEDS WATER
+2026-12-02T13:40:00 EVENT watering detected rise=12.3400
+2026-12-02T21:00:00 EVENT drying=FAST rate=5.2000%/h expected=1.9000%/h light=OTHER maybe=drainage,heat,loose-sensor
+```
 
 ## Day/night light goal (opt-in)
 - Menu 8 sets `sunrise`/`sunset`; a blank line turns the mode off. Menu 9 sets `light_hours`.
@@ -326,6 +369,46 @@ If you edit the file by hand while monitoring, apply it with
 - Today's total is saved after every reading and restored after a restart, but only if
   the saved date is today and the clock looked sane.
 
+## Sensor fusion (spec 3.1)
+Code: `src/fusion.c`, `src/dry_model.c`, `src/explain.c` (pure functions; `monitor.c`
+only gathers readings and calls them). Light state for all of it: **BRIGHT** = a reading
+at or above `optimal_light - 5.0000` (the same test as the day/night goal); **NIGHT** =
+outside sunrise–sunset (only when they are set); otherwise **DIM**.
+
+**`plant=` status:** one decision from both sensors.
+| Soil verdict | Light | `plant=` |
+|---|---|---|
+| NEEDS WATER | BRIGHT, 3 readings in a row | `STRESSED`: transpiring hard with no water in reserve |
+| NEEDS WATER | DIM or NIGHT | `NEEDS WATER`: just thirsty |
+| TOO WET | light verdict NEEDS MORE LIGHT, 3 in a row | `ROT RISK`: a pot that won't dry out (a heuristic, not a diagnosis) |
+| TOO WET | anything else | `TOO WET` |
+| SOIL OK | any | `OK` |
+| either sensor failed | | `UNKNOWN(light)` / `UNKNOWN(soil)` / `UNKNOWN(both)` |
+
+An `EVENT plant=<new> was=<old>` line is written only when the status changes.
+
+**Drying rate and `eta=`** (I2C sensor only): the drop in moisture is learned separately
+for BRIGHT intervals and for OTHER (dim + night) intervals, as `dry_bright=` and
+`dry_other=` in percentage points per hour (`NA` until an hour of data). Old data is
+halved once a bucket passes 7 days. `eta=` is the time until the soil verdict becomes
+NEEDS WATER, stepping through day and night with each rate. Day steps are weighted by how
+much of today's daylight was bright. It needs sunrise/sunset (`eta=n/a` without them).
+Other values: `learning`, `now`, `none` (not drying), `>7d`. This is a first-order
+estimate: real drying slows as the pot dries and depends on temperature.
+
+**Watering:** a rise of 8 points or more between two readings logs `EVENT watering
+detected` and skips the next 30 minutes of drainage. It does not reset what was learned.
+
+**`EVENT drying=FAST`:** each clock hour is compared with the long-run rate for the
+light it had. It fires when the hour dried at least 2× that rate and at least 2.0 %/h.
+Hours with under 80 % usable readings, or with a watering, are skipped.
+
+**Trying it on the Pi:** water the plant and look for one `EVENT watering detected`.
+Let the soil dry below the optimum under a bright lamp and look for
+`plant=NEEDS WATER`, then `STRESSED` on the third reading. Turn the lamp off and it
+should drop back to `NEEDS WATER`. Set sunrise/sunset (menu 8); after an hour each of
+bright and dim light, `eta=` should change from `learning` to a time.
+
 ---
 
 # Known bugs
@@ -335,6 +418,14 @@ If you edit the file by hand while monitoring, apply it with
   `fsync` durability and the clock checks. So far they have only been verified with unit
   tests and fake hardware on a desktop. The real procedures are in
   `scripts/fault/README.md`.
+- **Untested on real hardware: sensor fusion, the drying model and `EVENT drying=FAST`.**
+  Verified only with unit tests and fake sensors on a desktop. The thresholds (8-point
+  watering rise, 2× / 2.0 %/h, 3-reading debounce) are untuned guesses until real data
+  exists.
+- **The ETA ignores daylight-saving changes**: it steps through local clock minutes as
+  if every day were 24 hours long.
+- **The `drying=FAST` window is not saved across restarts.** The hour in progress
+  during a restart is never judged.
 - **Menu item 3 with the GPIO backend** prints "soil moisture is not implemented yet".
   A 1-bit sensor has no percentage to set an optimum for.
 - **The GPIO backend needs libgpiod v2** (`gpioget --numeric -c ...`). With libgpiod
@@ -377,6 +468,11 @@ If you edit the file by hand while monitoring, apply it with
   intentional, so pictures don't auto-brighten. In very bright light the image can
   saturate near 100. Lower `CAM_SHUTTER_US` in `include/camera.h` if the baseline
   capture warns about it.
+- **Touching the soil probe can look like watering.** Pulling it out and pushing it back
+  in, or bumping it, can raise the reading 8+ points in one interval. That logs `EVENT
+  watering detected` and pauses learning for 30 minutes.
+- **The GPIO soil backend gets `plant=` but `eta=n/a`.** A 1-bit sensor has no moisture
+  number to learn a drying rate from.
 - **The soil temperature is informational only** (about ±2 °C); it measures the sensor's
   chip, not the soil.
 - **Overnight light windows (sunset before sunrise) aren't supported**, and "too much
