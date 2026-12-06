@@ -2,20 +2,24 @@
 
 #include "menu.h"
 
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include "camera.h"
 #include "daylight.h"
 #include "exit_codes.h"
+#include "hwlock.h"
 #include "light.h"
 #include "log.h"
 #include "service.h"
 #include "sig.h"
 #include "soil_i2c.h"
 #include "state.h"
+#include "supervisor.h"
 
 enum read_result { READ_OK, READ_TOO_LONG, READ_EOF };
 
@@ -112,11 +116,57 @@ static void status_text(char *buf, size_t len)
     snprintf(buf, len, "monitor service unreachable");
 }
 
+/*
+ * process_model=multi: "workers: hub up | camera up, 2 restarts (last
+ * killed(9)) | soil restarting", from state/supervisor.txt. False when
+ * there is no live supervisor (in-process model, or a stale file).
+ */
+static bool workers_text(char *buf, size_t len)
+{
+    FILE *f = fopen(SUP_STATUS_PATH, "r");
+    if (!f)
+        return false;
+    char line[256];
+    size_t used = 0;
+    bool alive = false;
+    buf[0] = '\0';
+    while (fgets(line, sizeof line, f)) {
+        int pid, restarts;
+        char name[16], state[16], last[32];
+        if (sscanf(line, "supervisor pid=%d", &pid) == 1) {
+            char path[64], comm[32] = "";
+            snprintf(path, sizeof path, "/proc/%d/comm", pid);
+            FILE *c = fopen(path, "r");
+            if (c) {
+                alive = fgets(comm, sizeof comm, c) && strcmp(comm, "ps-super\n") == 0;
+                fclose(c);
+            }
+            continue;
+        }
+        if (sscanf(line, "child=%15s pid=%d state=%15s started_at=%*d incarnation=%*u"
+                         " restarts=%d last_exit=%31s", name, &pid, state, &restarts, last) != 5)
+            continue;
+        char one[96];
+        const char *st = strcmp(state, "running") == 0   ? "up"
+                       : strcmp(state, "waiting") == 0 ? "restarting" : "stopped";
+        if (restarts > 0)
+            snprintf(one, sizeof one, "%s%s %s, %d restart%s (last %s)", used ? " | " : "",
+                     name, st, restarts, restarts == 1 ? "" : "s", last);
+        else
+            snprintf(one, sizeof one, "%s%s %s", used ? " | " : "", name, st);
+        int n = snprintf(buf + used, len - used, "%s", one);
+        if (n > 0 && (size_t)n < len - used)
+            used += (size_t)n;
+    }
+    fclose(f);
+    return alive && used > 0;
+}
+
 static void show_menu(const struct config *cfg, const struct soil_config *soil,
                       const struct daylight_config *day)
 {
     char opt[FIXED4_STR_LEN], sopt[FIXED4_STR_LEN], item3[64] = "", win[16], hrs[16];
-    char status[160] = "";
+    char status[160] = "", workers[200] = "";
     if (soil->backend == SOIL_BACKEND_I2C)
         snprintf(item3, sizeof item3, " (0-100)   [%s]",
                  fixed4_format(soil->optimal, sopt, sizeof sopt));
@@ -124,8 +174,12 @@ static void show_menu(const struct config *cfg, const struct soil_config *soil,
         char s[140];
         status_text(s, sizeof s);
         snprintf(status, sizeof status, "  [%s]", s);
+        char w[180];
+        if (svc_status() == SVC_RUNNING && workers_text(w, sizeof w))
+            snprintf(workers, sizeof workers, "  [workers: %s]\n", w);
     }
     printf("\n=== plantsense ===%s\n"
+           "%s"
            "1. Set capture interval (seconds)      [%d]\n"
            "2. Set optimal light level (0-100)     [%s]\n"
            "3. Set optimal soil moisture%s\n"
@@ -136,7 +190,7 @@ static void show_menu(const struct config *cfg, const struct soil_config *soil,
            "9. Set optimal light hours per day     [%s h]\n"
            "%s"
            "> ",
-           status, cfg->interval_s, fixed4_format(cfg->optimal_light, opt, sizeof opt), item3,
+           status, workers, cfg->interval_s, fixed4_format(cfg->optimal_light, opt, sizeof opt), item3,
            g_svc ? "5. Watch live readings\n6. Exit (monitoring keeps running)\n"
                  : "5. Start monitoring\n6. Exit\n",
            day_window(day, win, sizeof win),
@@ -153,7 +207,16 @@ static bool other_monitor_running(void)
 static void save(const struct config *cfg, const struct soil_config *soil,
                  const struct daylight_config *day)
 {
-    if (config_save_settings(CONFIG_PATH, cfg, soil, day) != CONFIG_OK) {
+    /* fusion= is set in the file only, never in the menu: keep what is on
+     * disk now (a hand edit since start-up included), default if unreadable. */
+    struct fusion_config fusion;
+    struct process_config proc;  /* process_model=: file only too */
+    char fwhy[160];
+    fusion_config_defaults(&fusion);
+    config_process_defaults(&proc);
+    config_load_full(CONFIG_PATH, NULL, NULL, NULL, &fusion, fwhy, sizeof fwhy);
+    config_load_process(CONFIG_PATH, &proc, fwhy, sizeof fwhy);
+    if (config_save_with_process(CONFIG_PATH, cfg, soil, day, &fusion, &proc) != CONFIG_OK) {
         fprintf(stderr, "ERROR: could not save %s; setting kept for this run only.\n",
                 CONFIG_PATH);
         return;
@@ -204,6 +267,26 @@ static bool confirm(bool warned, bool *eof)
     return ok;
 }
 
+/*
+ * state/hw.lock around a panel reading, so the background monitor's sensor
+ * workers never drive the same device at the same time, and the camera
+ * worker's stale-image cleanup never deletes our in-flight image. Returns
+ * the lock fd, or -1 to go ahead unlocked (no state/ dir we can use).
+ */
+static int lock_device(enum hw_device dev)
+{
+    int fd = -1;
+    if ((mkdir(STATE_DIR, 0755) != 0 && errno != EEXIST) || hwlock_open(HW_LOCK_PATH, &fd) != 0)
+        return -1;
+    if (hwlock_try(fd, dev) == 0)
+        return fd;
+    printf("Waiting for the background monitor to finish its reading...\n");
+    fflush(stdout);
+    if (hwlock_acquire(fd, dev, sig_flag()) != 0)
+        hwlock_close(&fd);  /* Ctrl-C: the read below aborts at once anyway */
+    return fd;
+}
+
 /* Menu 2 "c": average BASELINE_FRAMES captures in the plant's ideal light. */
 static bool capture_baseline(struct config *cfg, const struct soil_config *soil,
                              const struct daylight_config *day)
@@ -224,8 +307,11 @@ static bool capture_baseline(struct config *cfg, const struct soil_config *soil,
     char why[160];
     /* camera_measure deletes its temp image on every path, and honors the
      * SIGINT/SIGTERM flag mid-capture; baseline_capture checks it between frames. */
-    if (baseline_capture(camera_measure, CAM_TIMEOUT_MS, sig_flag(), CAM_E_ABORTED,
-                         &v, why, sizeof why) != 0) {
+    int hw = lock_device(HW_CAMERA);
+    int brc = baseline_capture(camera_measure, CAM_TIMEOUT_MS, sig_flag(), CAM_E_ABORTED,
+                               &v, why, sizeof why);
+    hwlock_close(&hw);
+    if (brc != 0) {
         fprintf(stderr, "ERROR: baseline capture failed: %s\n", why);
         return !sig_pending();
     }
@@ -272,8 +358,11 @@ static bool capture_soil_optimal(const struct config *cfg, struct soil_config *s
     printf("Reading soil sensor...\n");
     struct soil_i2c_reading rd;
     char why[160], m[FIXED4_STR_LEN];
-    if (soil_i2c_measure(&mon->soil_id_checked, soil->dry_raw, soil->wet_raw,
-                         &rd, why, sizeof why) != SOIL_I2C_OK) {
+    int hw = lock_device(HW_SOIL);
+    int src = soil_i2c_measure(&mon->soil_id_checked, soil->dry_raw, soil->wet_raw,
+                               &rd, why, sizeof why);
+    hwlock_close(&hw);
+    if (src != SOIL_I2C_OK) {
         fprintf(stderr, "ERROR: soil sensor: %s\n", why);
         return !sig_pending();
     }
@@ -317,8 +406,11 @@ static bool calibrate(const struct config *cfg, struct soil_config *soil,
     printf("Reading soil sensor...\n");
     struct soil_i2c_reading rd;
     char why[160];
-    if (soil_i2c_measure(&mon->soil_id_checked, soil->dry_raw, soil->wet_raw,
-                         &rd, why, sizeof why) != SOIL_I2C_OK) {
+    int hw = lock_device(HW_SOIL);
+    int src = soil_i2c_measure(&mon->soil_id_checked, soil->dry_raw, soil->wet_raw,
+                               &rd, why, sizeof why);
+    hwlock_close(&hw);
+    if (src != SOIL_I2C_OK) {
         fprintf(stderr, "ERROR: soil sensor: %s\n", why);
         return !sig_pending();
     }

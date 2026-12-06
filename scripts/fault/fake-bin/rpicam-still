@@ -3,9 +3,16 @@
 # plantsense's PATH (see scripts/fault/README.md). The production binary has
 # no test hooks: PATH is the only mechanism.
 #
+# While /tmp/plantsense_camera_delay exists: sleep the whole number of
+# seconds written in it first (experiments/e1_isolation.sh). A delay past
+# CAM_TIMEOUT_MS (15 s) means plantsense kills the capture as a timeout.
 # While /tmp/plantsense_fault_camera exists: fail like a broken camera.
 # Otherwise: run the real camera with the same arguments. The absolute path
 # means this can never find and re-run itself.
+if [ -e /tmp/plantsense_camera_delay ]; then
+    delay=$(head -c 16 /tmp/plantsense_camera_delay 2>/dev/null | tr -cd '0-9')
+    [ -n "$delay" ] && [ "$delay" -gt 0 ] && sleep "$delay"
+fi
 if [ -e /tmp/plantsense_fault_camera ]; then
     echo "rpicam-still: fault injected (/tmp/plantsense_fault_camera exists)" >&2
     exit 1

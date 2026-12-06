@@ -30,6 +30,17 @@ static bool parse_u64(const char *s, int64_t max, int64_t *out)
     return true;
 }
 
+/* Optional '-', then as parse_u64, within [-max, max]. */
+static bool parse_i64(const char *s, int64_t max, int64_t *out)
+{
+    bool neg = *s == '-';
+    int64_t v;
+    if (!parse_u64(s + neg, max, &v))
+        return false;
+    *out = neg ? -v : v;
+    return true;
+}
+
 /* A bare session file name: no slashes, no dot-dot, printable. */
 static bool valid_session(const char *s)
 {
@@ -134,8 +145,48 @@ enum state_load_result state_load(const char *path, struct run_state *st,
 
 int state_save(const char *path, const struct run_state *st)
 {
-    char buf[512];
-    int n = snprintf(buf, sizeof buf,
+    return state_save_full(path, st, NULL);
+}
+
+/* cnt_ keys (none when `c` is NULL), then the drying model, then the rest. */
+static int save(const char *path, const struct run_state *st, const struct dry_state *dry,
+                const struct hb_counters *c, uint64_t starts)
+{
+    char buf[2048];
+    int d = 0;
+    if (c) {
+        d = snprintf(buf, sizeof buf, "cnt_starts=%llu\n", (unsigned long long)starts);
+        for (size_t k = 0; k < HB_COUNTER_N && d > 0 && (size_t)d < sizeof buf; k++) {
+            uint64_t v;
+            memcpy(&v, (const char *)c + HB_COUNTER_DESC[k].offset, sizeof v);
+            int n = snprintf(buf + d, sizeof buf - (size_t)d, "cnt_%s=%llu\n",
+                             HB_COUNTER_DESC[k].name, (unsigned long long)v);
+            d = n < 0 ? -1 : d + n;
+        }
+    }
+    if (d < 0 || (size_t)d >= sizeof buf) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    if (dry) {
+        int n = snprintf(buf + d, sizeof buf - (size_t)d,
+                     "dry_b_drop=%lld\ndry_b_s=%lld\ndry_o_drop=%lld\ndry_o_s=%lld\n"
+                     "dry_prev=%d\ndry_prev_m=%lld\ndry_prev_t=%lld\ndry_prev_light=%d\n"
+                     "dry_settle=%lld\ndry_seen=%lld\ndry_seen_date=%ld\n",
+                     (long long)dry->bucket[DRY_BRIGHT].sum_drop,
+                     (long long)dry->bucket[DRY_BRIGHT].sum_s,
+                     (long long)dry->bucket[DRY_OTHER].sum_drop,
+                     (long long)dry->bucket[DRY_OTHER].sum_s, dry->have_prev ? 1 : 0,
+                     (long long)dry->prev_moisture, (long long)dry->prev_t,
+                     (int)dry->prev_light, (long long)dry->settle_until,
+                     (long long)dry->seen_today_s, (long)dry->seen_date);
+        d = n < 0 ? -1 : d + n;
+    }
+    if (d < 0 || (size_t)d >= sizeof buf) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    int n = snprintf(buf + d, sizeof buf - (size_t)d,
                      /* Optional keys first: then any truncation of this file
                       * loses a required key or the final newline, so a cut
                       * file can never load as complete. */
@@ -147,11 +198,131 @@ int state_save(const char *path, const struct run_state *st)
                      st->running ? 1 : 0, (long long)st->last_tick, st->session,
                      (long)st->light_date, (long long)st->light_today_s,
                      st->light_summary_done ? 1 : 0);
-    if (n < 0 || (size_t)n >= sizeof buf) {
+    if (n < 0 || (size_t)n >= sizeof buf - (size_t)d) {
         errno = EOVERFLOW;
         return -1;
     }
-    return durable_replace(path, buf, (size_t)n);
+    return durable_replace(path, buf, (size_t)(d + n));
+}
+
+int state_save_full(const char *path, const struct run_state *st,
+                    const struct dry_state *dry)
+{
+    return save(path, st, dry, NULL, 0);
+}
+
+int state_save_counters(const char *path, const struct run_state *st,
+                        const struct dry_state *dry, const struct hb_counters *c,
+                        uint64_t starts)
+{
+    return save(path, st, dry, c, starts);
+}
+
+bool state_load_counters(const char *path, struct hb_counters *c, uint64_t *starts)
+{
+    memset(c, 0, sizeof *c);
+    *starts = 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+    struct hb_counters tmp = { 0 };
+    uint64_t st = 0;
+    size_t loaded = 0;
+    bool whole = true;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        char *eq = strchr(line, '=');
+        if (!nl || !eq) {  /* cut off mid-write, or garbage: trust none of it */
+            whole = false;
+            break;
+        }
+        *nl = '\0';
+        *eq = '\0';
+        if (strncmp(line, "cnt_", 4) != 0)
+            continue;
+        int64_t v;
+        if (!parse_u64(eq + 1, INT64_MAX, &v))
+            continue;  /* bad value: that counter stays zero */
+        if (strcmp(line + 4, "starts") == 0) {
+            st = (uint64_t)v;
+            loaded++;
+            continue;
+        }
+        for (size_t k = 0; k < HB_COUNTER_N; k++)
+            if (strcmp(line + 4, HB_COUNTER_DESC[k].name) == 0) {
+                uint64_t u = (uint64_t)v;
+                memcpy((char *)&tmp + HB_COUNTER_DESC[k].offset, &u, sizeof u);
+                loaded++;
+                break;
+            }  /* unknown cnt_ key: ignored */
+    }
+    whole = whole && !ferror(f);
+    fclose(f);
+    if (!whole)
+        return false;
+    *c = tmp;
+    *starts = st;
+    return loaded == HB_COUNTER_N + 1;
+}
+
+/* Generous bound on |sum_drop|: 100 points every second for a whole window. */
+#define DRY_DROP_MAX ((int64_t)LIGHT_LEVEL_MAX * RATE_WINDOW_S)
+
+bool state_load_dry(const char *path, struct dry_state *dry)
+{
+    struct dry_state tmp;
+    dry_state_init(&tmp);
+    dry_state_init(dry);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return false;
+
+    static const char *const keys[] = {
+        "dry_b_drop", "dry_b_s", "dry_o_drop", "dry_o_s", "dry_prev", "dry_prev_m",
+        "dry_prev_t", "dry_prev_light", "dry_settle", "dry_seen", "dry_seen_date",
+    };
+    enum { NKEYS = sizeof keys / sizeof keys[0] };
+    static_assert(NKEYS < 31, "seen is an int bit set");
+    int seen = 0;
+    bool ok = true;
+    char line[256];
+    while (ok && fgets(line, sizeof line, f)) {
+        char *nl = strchr(line, '\n');
+        char *eq = strchr(line, '=');
+        if (!nl || !eq) {  /* cut off mid-write, or garbage */
+            ok = false;
+            break;
+        }
+        *nl = '\0';
+        *eq = '\0';
+        const char *val = eq + 1;
+        int k = 0;
+        while (k < NKEYS && strcmp(line, keys[k]) != 0)
+            k++;
+        if (k == NKEYS)
+            continue;  /* run_state's keys, or a newer version's */
+        int64_t v = 0;
+        switch (k) {
+        case 0: ok = parse_i64(val, DRY_DROP_MAX, &tmp.bucket[DRY_BRIGHT].sum_drop); break;
+        case 1: ok = parse_u64(val, RATE_WINDOW_S, &tmp.bucket[DRY_BRIGHT].sum_s); break;
+        case 2: ok = parse_i64(val, DRY_DROP_MAX, &tmp.bucket[DRY_OTHER].sum_drop); break;
+        case 3: ok = parse_u64(val, RATE_WINDOW_S, &tmp.bucket[DRY_OTHER].sum_s); break;
+        case 4: ok = parse_u64(val, 1, &v); tmp.have_prev = v == 1; break;
+        case 5: ok = parse_u64(val, LIGHT_LEVEL_MAX, &tmp.prev_moisture); break;
+        case 6: ok = parse_u64(val, INT64_MAX, &tmp.prev_t); break;
+        case 7: ok = parse_u64(val, DRY_END_UNKNOWN, &v); tmp.prev_light = (enum dry_end)v; break;
+        case 8: ok = parse_u64(val, INT64_MAX, &tmp.settle_until); break;
+        case 9: ok = parse_u64(val, 86400, &tmp.seen_today_s); break;
+        case 10: ok = parse_u64(val, 99991231, &v); tmp.seen_date = (int32_t)v; break;
+        }
+        seen |= 1 << k;
+    }
+    ok = ok && !ferror(f) && seen == (1 << NKEYS) - 1;
+    fclose(f);
+    if (ok)
+        *dry = tmp;
+    return ok;
 }
 
 int state_lock(const char *path, int *fd_out)

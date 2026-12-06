@@ -4,8 +4,10 @@
 /*
  * Process exit codes, for supervisors (systemd, scripts) to act on.
  * 1 is deliberately unused so it never collides with a generic failure.
- * deploy/plantsense.service.in lists CONFIG, USAGE and LOCKED in
- * RestartPreventExitStatus: restarting cannot fix any of them.
+ * deploy/plantsense.service.in lists CONFIG, USAGE, LOCKED and SOCKPATH in
+ * RestartPreventExitStatus: restarting cannot fix any of them. The
+ * supervisor (src/supervisor.c) uses the same set: a child exiting with one
+ * of them stops every child, and the supervisor exits with that code.
  */
 enum plantsense_exit {
     PS_EXIT_OK     = 0,  /* menu Exit, EOF on stdin, Ctrl-C at the menu, SIGTERM,
@@ -29,6 +31,9 @@ enum plantsense_exit {
     PS_EXIT_USAGE  = 7,  /* unknown command-line arguments; usage printed */
     PS_EXIT_LOCKED = 8,  /* another plantsense holds state/plantsense.lock
                           * ("plantsense is already running") */
+    PS_EXIT_SOCKPATH = 9, /* <WorkingDirectory>/state/hub.sock does not fit in
+                          * sockaddr_un.sun_path (107 bytes on Linux): move
+                          * the repo to a shorter path. Restarting cannot help. */
 };
 
 #endif

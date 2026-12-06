@@ -94,6 +94,9 @@ char *daylight_format_tenths(int32_t tenths, char *buf, size_t len);
 /* Seconds -> tenths of an hour, rounded DOWN so we never overstate light. */
 int32_t daylight_seconds_to_tenths(int64_t s);
 
+/* The bright-tick predicate: level >= optimal - LIGHT_BAND. */
+bool daylight_is_bright(fixed4_t level, fixed4_t optimal);
+
 /* Exactly sunrise is day; exactly sunset is night. */
 bool is_daytime(int now_minutes, int sunrise, int sunset);
 

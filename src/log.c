@@ -97,6 +97,33 @@ void log_append_daylight(char *buf, size_t len, enum daylight_now now,
              daylight_format_tenths(goal_tenths, g, sizeof g));
 }
 
+void log_append_plant(char *buf, size_t len, const char *status)
+{
+    size_t used = strnlen(buf, len);
+    if (used < len)
+        snprintf(buf + used, len - used, " plant=%s", status);
+}
+
+void log_append_drying(char *buf, size_t len, const char *eta, const fixed4_t *bright,
+                       const fixed4_t *other)
+{
+    size_t used = strnlen(buf, len);
+    if (used >= len)
+        return;
+    bool nl = used > 0 && buf[used - 1] == '\n';
+    char b[FIXED4_STR_LEN] = "NA", o[FIXED4_STR_LEN] = "NA", suffix[128];
+    if (bright)
+        fixed4_format(*bright, b, sizeof b);
+    if (other)
+        fixed4_format(*other, o, sizeof o);
+    int n = snprintf(suffix, sizeof suffix, " eta=%s dry_bright=%s%%/h dry_other=%s%%/h%s",
+                     eta, b, o, nl ? "\n" : "");
+    size_t at = used - (nl ? 1 : 0);
+    if (n < 0 || (size_t)n >= len - at)
+        return;
+    memcpy(buf + at, suffix, (size_t)n + 1);
+}
+
 void log_format_day_summary(char *buf, size_t len, time_t when, int64_t total_s,
                             int32_t goal_tenths, bool met)
 {
